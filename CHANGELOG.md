@@ -11,6 +11,12 @@
   a notification says to select it in the sidebar, the preview reads the pane
   there, and close and rename refuse them. A machine that does not answer keeps
   its last rows, and the footer says it is unavailable.
+- Show a Pi row's session name as its summary, not its whole terminal title
+  (#31). Pi's title is `<app> - <name> - <folder>`, and the folder already has
+  its own column, so the summary is the name `auto_titles` reads from it: it
+  matches the tab title, and the row drops it when the two are the same. An
+  OmO pane Herdr reports as Pi keeps its activity as the summary, as one
+  reported as OmO does.
 - Add GitHub Copilot CLI as an `auto_titles` source (#30). Copilot sets its
   terminal title to `<session title> - GitHub Copilot`, so the title is read
   from the snapshot Herdr already reports, with the suffix removed, and no
