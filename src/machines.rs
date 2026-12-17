@@ -22,6 +22,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 pub const REFRESH: f64 = 3.0;
 pub const FAIL_BACKOFF: f64 = 30.0;
 pub const CACHE_TTL_SECS: i128 = 24 * 60 * 60;
+pub const CACHE_TOUCH_SECS: i128 = 60 * 60;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedEntry {
+    answer: String,
+    saved_at: i128,
+}
 
 /// Something a background thread brought back.
 pub enum Arrival {
@@ -34,8 +41,8 @@ pub enum Arrival {
 }
 
 enum Fetched {
-    Changed(String, Pool),
-    Unchanged,
+    Changed(CachedEntry, Pool),
+    Unchanged(Option<i128>),
 }
 
 enum Listing {
@@ -66,7 +73,7 @@ pub struct Machines {
     receiver: Receiver<Message>,
     states: HashMap<String, FetchState>,
     reading: HashSet<String>,
-    last_answers: HashMap<String, String>,
+    last_answers: HashMap<String, CachedEntry>,
 }
 
 impl Machines {
@@ -94,6 +101,9 @@ impl Machines {
                 let _ = list_sender.send(Message::ListFailed);
                 return;
             };
+            if let Some(dir) = fetch_cache_dir.as_deref() {
+                evict_unlisted_cache(dir, &all_enabled_labels(&machines));
+            }
             let labels = enabled_labels(&machines, &wanted);
             let _ = list_sender.send(Message::Labels(labels.clone()));
             for label in labels {
@@ -166,16 +176,22 @@ impl Machines {
                     self.listing = Listing::Failed;
                 }
                 Message::Fetched(label, result) => match result {
-                    Ok(Fetched::Unchanged) => {
+                    Ok(Fetched::Unchanged(refreshed_at)) => {
                         self.states.insert(label.clone(), FetchState::Idle(now + REFRESH));
+                        if let (Some(saved_at), Some(entry)) = (refreshed_at, self.last_answers.get_mut(&label)) {
+                            entry.saved_at = saved_at;
+                        }
                         arrivals.push(Arrival::Unchanged(label));
                     }
-                    Ok(Fetched::Changed(answer, pool)) => {
+                    Ok(Fetched::Changed(entry, pool)) => {
                         self.states.insert(label.clone(), FetchState::Idle(now + REFRESH));
-                        if self.last_answers.get(&label) == Some(&answer) {
+                        if self.last_answers.get(&label).map(|prev| prev.answer.as_str()) == Some(entry.answer.as_str()) {
+                            if let Some(prev) = self.last_answers.get_mut(&label) {
+                                prev.saved_at = entry.saved_at;
+                            }
                             arrivals.push(Arrival::Unchanged(label));
                         } else {
-                            self.last_answers.insert(label.clone(), answer);
+                            self.last_answers.insert(label.clone(), entry);
                             arrivals.push(Arrival::Rows(label, Ok(pool)));
                         }
                     }
@@ -235,12 +251,12 @@ fn spawn_fetch(
     label: String,
     config: Config,
     timeout_ms: u64,
-    previous_answer: Option<String>,
+    previous: Option<CachedEntry>,
     cache_dir: Option<PathBuf>,
     sender: Sender<Message>,
 ) {
     std::thread::spawn(move || {
-        let result = fetch_and_cache(&bin, &label, &config, timeout_ms, previous_answer.as_deref(), cache_dir.as_deref());
+        let result = fetch_and_cache(&bin, &label, &config, timeout_ms, previous.as_ref(), cache_dir.as_deref());
         let _ = sender.send(Message::Fetched(label, result));
     });
 }
@@ -256,17 +272,40 @@ fn cache_path(cache_dir: &Path, label: &str) -> PathBuf {
     cache_dir.join(format!("{}.json", &crate::sha256::hexdigest(label.as_bytes())[..16]))
 }
 
-fn save_cached(cache_dir: &Path, label: &str, answer: &str) {
+fn save_cached(cache_dir: &Path, label: &str, answer: &str) -> i128 {
+    let saved_at = unix_now();
     let mut map = Map::new();
     map.insert("version", Value::Int(1));
     map.insert("label", Value::str(label));
-    map.insert("saved_at", Value::Int(unix_now()));
+    map.insert("saved_at", Value::Int(saved_at));
     map.insert("answer", Value::str(answer));
     let path = cache_path(cache_dir, label);
     let _ = write_atomic(&path, ".machine-", ".json", pyjson::dumps(&Value::Dict(map), false).as_bytes());
+    saved_at
 }
 
-fn load_cached(cache_dir: &Path, sources: &MachineSources, config: &Config) -> (BTreeMap<String, Pool>, HashMap<String, String>) {
+fn evict_unlisted_cache(cache_dir: &Path, enabled: &HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else { return };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        if name.starts_with('.') || !name.ends_with(".json") {
+            continue;
+        }
+        let Ok(data) = std::fs::read(entry.path()) else { continue };
+        let Ok(text) = String::from_utf8(data) else { continue };
+        let Ok(value) = pyjson::loads(&text) else { continue };
+        if !matches!(value.get("version"), Value::Int(1)) {
+            continue;
+        }
+        let Some(label) = value.get("label").as_str().filter(|l| !l.is_empty()) else { continue };
+        if !enabled.contains(label) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn load_cached(cache_dir: &Path, sources: &MachineSources, config: &Config) -> (BTreeMap<String, Pool>, HashMap<String, CachedEntry>) {
     let mut pools = BTreeMap::new();
     let mut answers = HashMap::new();
     let Ok(entries) = std::fs::read_dir(cache_dir) else { return (pools, answers) };
@@ -295,7 +334,7 @@ fn load_cached(cache_dir: &Path, sources: &MachineSources, config: &Config) -> (
         let answer = pystr::strip(raw_answer).to_string();
         if let Ok(pool) = pool_of(label, &answer, config) {
             pools.insert(label.to_string(), pool);
-            answers.insert(label.to_string(), answer);
+            answers.insert(label.to_string(), CachedEntry { answer, saved_at: *saved_at });
         }
     }
     (pools, answers)
@@ -304,6 +343,17 @@ fn load_cached(cache_dir: &Path, sources: &MachineSources, config: &Config) -> (
 /// `args` run on the machine `label`.
 pub fn on_machine(label: &str, args: &[&str]) -> Vec<String> {
     ["--machine", label].iter().chain(args).map(|arg| arg.to_string()).collect()
+}
+
+fn all_enabled_labels(machines: &Value) -> HashSet<String> {
+    let Value::List(machines) = machines else { return HashSet::new() };
+    machines
+        .iter()
+        .filter(|machine| machine.get("enabled").is_true())
+        .filter_map(|machine| machine.get("label").as_str())
+        .filter(|label| !label.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// The labels of the enabled machines `sources` includes, from
@@ -325,21 +375,26 @@ fn fetch_and_cache(
     label: &str,
     config: &Config,
     timeout_ms: u64,
-    previous_answer: Option<&str>,
+    previous: Option<&CachedEntry>,
     cache_dir: Option<&Path>,
 ) -> std::result::Result<Fetched, String> {
     let args = on_machine(label, &["api", "snapshot"]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = herdr(bin, &args, timeout_ms)?;
     let answer = pystr::strip(&String::from_utf8_lossy(&out)).to_string();
-    if previous_answer == Some(answer.as_str()) {
-        return Ok(Fetched::Unchanged);
+    if let Some(prev) = previous {
+        if prev.answer == answer {
+            let refreshed = if unix_now() - prev.saved_at >= CACHE_TOUCH_SECS {
+                cache_dir.map(|dir| save_cached(dir, label, &answer))
+            } else {
+                None
+            };
+            return Ok(Fetched::Unchanged(refreshed));
+        }
     }
     let pool = pool_of(label, &answer, config)?;
-    if let Some(dir) = cache_dir {
-        save_cached(dir, label, &answer);
-    }
-    Ok(Fetched::Changed(answer, pool))
+    let saved_at = cache_dir.map(|dir| save_cached(dir, label, &answer)).unwrap_or_else(unix_now);
+    Ok(Fetched::Changed(CachedEntry { answer, saved_at }, pool))
 }
 
 /// A machine's `api snapshot` answer as its rows.
@@ -411,10 +466,9 @@ mod tests {
         format!(r#"{{"id": "cli:api:snapshot", "result": {{"snapshot": {}}}}}"#, pyjson::dumps(&snap, false))
     }
 
+    #[cfg(unix)]
     fn config_with(include: &[&str]) -> Config {
-        let mut config = Config::default();
-        config.machines = Some(sources(include));
-        config
+        Config { machines: Some(sources(include)), ..Config::default() }
     }
 
     fn write_cache_entry(dir: &Path, filename: &str, version: Value, label: &str, saved_at: i128, answer: &str) {
@@ -455,7 +509,7 @@ mod tests {
 
         let (pools, answers) = load_cached(&cache_dir, &sources(&["drm", "badver", "expired", "future"]), &Config::default());
         assert_eq!(pools.keys().cloned().collect::<Vec<_>>(), vec!["drm"]);
-        assert_eq!(answers.get("drm"), Some(&answer_drm));
+        assert_eq!(answers.get("drm").map(|e| e.answer.as_str()), Some(answer_drm.as_str()));
         assert!(!pools["drm"].items.is_empty());
         assert!(pools["drm"].items.iter().all(|item| item.machine.as_deref() == Some("drm")));
     }
@@ -552,7 +606,78 @@ mod tests {
         assert!(second.iter().any(|x| matches!(x, Arrival::Rows(l, Ok(_)) if l == "drm")));
 
         let (_, reloaded_answers) = load_cached(&cache_dir, &sources(&["*"]), &Config::default());
-        assert_eq!(reloaded_answers.get("drm"), Some(&answer_b));
+        assert_eq!(reloaded_answers.get("drm").map(|e| e.answer.as_str()), Some(answer_b.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_snapshot_refreshes_aging_saved_at_timestamp() {
+        let _env = crate::testutil::env_lock();
+        let dir = crate::testutil::TempDir::new();
+        let cache_dir = dir.path().join("cache");
+        let answer = snapshot_answer("boot-idle");
+        let old_saved_at = unix_now() - CACHE_TOUCH_SECS - 120;
+        let file = cache_path(&cache_dir, "drm");
+        write_cache_entry(
+            &cache_dir,
+            file.file_name().unwrap().to_str().unwrap(),
+            Value::Int(1),
+            "drm",
+            old_saved_at,
+            &answer,
+        );
+        let answer_file = dir.path().join("answer.json");
+        std::fs::write(&answer_file, &answer).unwrap();
+        let script = write_script(
+            dir.path(),
+            "herdr",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"drm\",\"enabled\":true}}]\\n'\nelse\n  cat '{}'\nfi\n",
+                answer_file.display()
+            ),
+        );
+        let mut vars = crate::testutil::EnvVars::new();
+        vars.set("HERDR_BIN_PATH", &script);
+
+        let (mut machines, _) = Machines::start(&config_with(&["*"]), Some(cache_dir.clone())).unwrap();
+        wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Unchanged(l) if l == "drm")));
+
+        let (_, reloaded) = load_cached(&cache_dir, &sources(&["*"]), &Config::default());
+        assert!(reloaded["drm"].saved_at > old_saved_at);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authoritative_list_evicts_disabled_and_removed_cache_files_only() {
+        let _env = crate::testutil::env_lock();
+        let dir = crate::testutil::TempDir::new();
+        let cache_dir = dir.path().join("cache");
+        let answer = snapshot_answer("boot-ok");
+        save_cached(&cache_dir, "drm", &answer);
+        save_cached(&cache_dir, "other", &answer);
+        save_cached(&cache_dir, "disabled", &answer);
+        save_cached(&cache_dir, "removed", &answer);
+
+        let answer_file = dir.path().join("answer.json");
+        std::fs::write(&answer_file, &answer).unwrap();
+        let script = write_script(
+            dir.path(),
+            "herdr",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"drm\",\"enabled\":true}},{{\"label\":\"other\",\"enabled\":true}},{{\"label\":\"disabled\",\"enabled\":false}}]\\n'\nelse\n  cat '{}'\nfi\n",
+                answer_file.display()
+            ),
+        );
+        let mut vars = crate::testutil::EnvVars::new();
+        vars.set("HERDR_BIN_PATH", &script);
+
+        let (mut machines, _) = Machines::start(&config_with(&["drm"]), Some(cache_dir.clone())).unwrap();
+        wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Labels(_))));
+
+        assert!(cache_path(&cache_dir, "drm").exists());
+        assert!(cache_path(&cache_dir, "other").exists());
+        assert!(!cache_path(&cache_dir, "disabled").exists());
+        assert!(!cache_path(&cache_dir, "removed").exists());
     }
 
     #[cfg(unix)]

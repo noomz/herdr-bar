@@ -1,6 +1,6 @@
 //! Command line entry point.
 
-use crate::app::{in_popup, jump, load_actions, run_action, Bar, Pool};
+use crate::app::{in_popup, load_actions, run_action, Bar, Pool};
 use crate::client::HerdrClient;
 use crate::config::Config;
 use crate::host;
@@ -41,6 +41,15 @@ fn out(text: &str) {
 
 pub fn state_dir() -> Option<PathBuf> {
     std::env::var_os("HERDR_PLUGIN_STATE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+pub fn machines_cache_dir() -> Option<PathBuf> {
+    let state_dir = state_dir()?;
+    let socket_path = std::env::var_os("HERDR_SOCKET_PATH").filter(|v| !v.is_empty());
+    let Some(socket_path) = socket_path else { return Some(state_dir.join("machines")) };
+    let absolute = crate::pyos::abspath(&socket_path.to_string_lossy());
+    let key = crate::sha256::hexdigest(absolute.as_bytes());
+    Some(state_dir.join("machines").join(&key[..24]))
 }
 
 pub fn state_path() -> Option<PathBuf> {
@@ -233,7 +242,7 @@ pub fn main(args: Vec<String>) -> i32 {
         icons::prefetch();
     }
     let fetch_config = config.clone();
-    let started_machines = Machines::start(&config, state_dir().map(|dir| dir.join("machines")));
+    let started_machines = Machines::start(&config, machines_cache_dir());
     // The plugin actions, when asked for, are a third read of their own.
     let actions = config.actions.then(|| {
         let mut client = client.clone();
@@ -303,7 +312,7 @@ pub fn main(args: Vec<String>) -> i32 {
             Err(error) => fail(&error.message),
         };
     }
-    if let Err(error) = jump(&mut bar.client, &item) {
+    if let Err(error) = bar.jump(&item) {
         return fail(&error.message);
     }
     if item.machine.is_some() {
@@ -320,4 +329,28 @@ pub fn main(args: Vec<String>) -> i32 {
     bar.recents.touch(&item.key, &item.title);
     bar.recents.save();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn machines_cache_dir_isolates_servers_by_socket_path() {
+        let _env = crate::testutil::env_lock();
+        let dir = crate::testutil::TempDir::new();
+        let mut vars = crate::testutil::EnvVars::new();
+        vars.set("HERDR_PLUGIN_STATE_DIR", dir.path());
+
+        vars.set("HERDR_SOCKET_PATH", "/tmp/herdr-a.sock");
+        let a = machines_cache_dir().unwrap();
+        vars.set("HERDR_SOCKET_PATH", "/tmp/herdr-b.sock");
+        let b = machines_cache_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(a.starts_with(dir.path().join("machines")));
+        assert!(b.starts_with(dir.path().join("machines")));
+
+        vars.set("HERDR_SOCKET_PATH", "");
+        assert_eq!(machines_cache_dir(), Some(dir.path().join("machines")));
+    }
 }
