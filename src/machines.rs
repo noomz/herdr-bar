@@ -272,7 +272,7 @@ fn cache_path(cache_dir: &Path, label: &str) -> PathBuf {
     cache_dir.join(format!("{}.json", &crate::sha256::hexdigest(label.as_bytes())[..16]))
 }
 
-fn save_cached(cache_dir: &Path, label: &str, answer: &str) -> i128 {
+fn save_cached(cache_dir: &Path, label: &str, answer: &str) -> Option<i128> {
     let saved_at = unix_now();
     let mut map = Map::new();
     map.insert("version", Value::Int(1));
@@ -280,8 +280,7 @@ fn save_cached(cache_dir: &Path, label: &str, answer: &str) -> i128 {
     map.insert("saved_at", Value::Int(saved_at));
     map.insert("answer", Value::str(answer));
     let path = cache_path(cache_dir, label);
-    let _ = write_atomic(&path, ".machine-", ".json", pyjson::dumps(&Value::Dict(map), false).as_bytes());
-    saved_at
+    write_atomic(&path, ".machine-", ".json", pyjson::dumps(&Value::Dict(map), false).as_bytes()).ok().map(|()| saved_at)
 }
 
 fn evict_unlisted_cache(cache_dir: &Path, enabled: &HashSet<String>) {
@@ -385,7 +384,7 @@ fn fetch_and_cache(
     if let Some(prev) = previous {
         if prev.answer == answer {
             let refreshed = if unix_now() - prev.saved_at >= CACHE_TOUCH_SECS {
-                cache_dir.map(|dir| save_cached(dir, label, &answer))
+                cache_dir.and_then(|dir| save_cached(dir, label, &answer))
             } else {
                 None
             };
@@ -393,7 +392,7 @@ fn fetch_and_cache(
         }
     }
     let pool = pool_of(label, &answer, config)?;
-    let saved_at = cache_dir.map(|dir| save_cached(dir, label, &answer)).unwrap_or_else(unix_now);
+    let saved_at = cache_dir.and_then(|dir| save_cached(dir, label, &answer)).unwrap_or(0);
     Ok(Fetched::Changed(CachedEntry { answer, saved_at }, pool))
 }
 
@@ -644,6 +643,10 @@ mod tests {
 
         let (_, reloaded) = load_cached(&cache_dir, &sources(&["*"]), &Config::default());
         assert!(reloaded["drm"].saved_at > old_saved_at);
+
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        assert_eq!(save_cached(&blocker.join("cache"), "drm", &answer), None);
     }
 
     #[cfg(unix)]

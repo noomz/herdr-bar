@@ -171,10 +171,14 @@ impl HerdrClient {
     }
 
     fn cli(&self, args: &[String]) -> Result<Value> {
+        self.cli_with_timeout(args, self.timeout + 4.0)
+    }
+
+    fn cli_with_timeout(&self, args: &[String], timeout: f64) -> Result<Value> {
         let mut argv = vec![self.bin_path.clone()];
         argv.extend(args.iter().cloned());
         let joined = args.join(" ");
-        let output = match crate::proc::run(&argv, self.timeout + 4.0) {
+        let output = match crate::proc::run(&argv, timeout) {
             Ok(output) => output,
             Err(crate::proc::RunError::Spawn(error)) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(HerdrError::new("herdr binary not found (set HERDR_BIN_PATH)"));
@@ -295,6 +299,10 @@ impl HerdrClient {
     /// A CLI request run on the saved machine `label`.
     pub fn cli_on(&self, label: &str, args: &[&str]) -> Result<Map> {
         HerdrClient::unwrap(self.cli(&crate::machines::on_machine(label, args))?)
+    }
+
+    pub fn cli_on_with_timeout(&self, label: &str, args: &[&str], timeout: f64) -> Result<Map> {
+        HerdrClient::unwrap(self.cli_with_timeout(&crate::machines::on_machine(label, args), timeout)?)
     }
 
     /// Ask the attached client to show `label` and focus `target` there.

@@ -1369,7 +1369,8 @@ impl Bar {
 
     pub fn jump(&mut self, item: &Item) -> Result<()> {
         let unvalidated = item.machine.as_deref().is_some_and(|label| self.unvalidated_remote.contains(label));
-        jump_checked(&mut self.client, item, unvalidated)
+        let machine_timeout = self.config.machines.as_ref().map(|m| m.timeout_ms as f64 / 1000.0);
+        jump_checked(&mut self.client, item, unvalidated, machine_timeout)
     }
 
     pub fn run(&mut self, terminal: &mut Terminal) -> Option<usize> {
@@ -1534,14 +1535,9 @@ pub fn run_action(client: &mut HerdrClient, item: &Item, popup: bool) -> Result<
     Ok(())
 }
 
-#[cfg(test)]
-pub fn jump(client: &mut HerdrClient, item: &Item) -> Result<()> {
-    jump_checked(client, item, false)
-}
-
-fn jump_checked(client: &mut HerdrClient, item: &Item, unvalidated: bool) -> Result<()> {
+fn jump_checked(client: &mut HerdrClient, item: &Item, unvalidated: bool, machine_timeout: Option<f64>) -> Result<()> {
     if let Some(machine) = item.machine.as_deref() {
-        return jump_on_machine(client, item, machine, unvalidated);
+        return jump_on_machine(client, item, machine, unvalidated, machine_timeout);
     }
     if item.kind == KIND_SPACE {
         return client.focus_workspace(&item.workspace_id);
@@ -1560,21 +1556,32 @@ fn jump_checked(client: &mut HerdrClient, item: &Item, unvalidated: bool) -> Res
 }
 
 fn snapshot_contains_target(snapshot: &Value, item: &Item) -> bool {
+    let field_eq = |entry: &Value, key: &str, wanted: &str| {
+        let value = entry.get(key);
+        value.truthy() && pyjson::py_str(value) == wanted
+    };
     let has_id = |list: &str, key: &str, wanted: &str| {
-        snapshot.get(list).list_or_empty().iter().any(|entry| {
-            let value = entry.get(key);
-            value.truthy() && pyjson::py_str(value) == wanted
-        })
+        snapshot.get(list).list_or_empty().iter().any(|entry| field_eq(entry, key, wanted))
     };
     if item.kind == KIND_SPACE {
         return has_id("workspaces", "workspace_id", &item.workspace_id);
     }
     if let Some(pane_id) = item.pane_id.as_deref().filter(|p| !p.is_empty()) {
-        if item.kind == KIND_AGENT {
-            return has_id("agents", "pane_id", pane_id);
-        }
-        if item.kind == KIND_PANE {
-            return has_id("panes", "pane_id", pane_id);
+        let list = if item.kind == KIND_AGENT {
+            Some("agents")
+        } else if item.kind == KIND_PANE {
+            Some("panes")
+        } else {
+            None
+        };
+        if let Some(list) = list {
+            let Some(entry) = snapshot.get(list).list_or_empty().iter().find(|entry| field_eq(entry, "pane_id", pane_id)) else {
+                return false;
+            };
+            if let Some(tab_id) = item.tab_id.as_deref().filter(|t| !t.is_empty()) {
+                return field_eq(entry, "tab_id", tab_id) && has_id("tabs", "tab_id", tab_id);
+            }
+            return true;
         }
     }
     if let Some(tab_id) = item.tab_id.as_deref().filter(|t| !t.is_empty()) {
@@ -1583,10 +1590,17 @@ fn snapshot_contains_target(snapshot: &Value, item: &Item) -> bool {
     false
 }
 
-fn validate_cached_remote(client: &HerdrClient, item: &Item, machine: &str) -> Result<()> {
-    let snapshot = HerdrClient::snapshot_of(client.cli_on(machine, &["api", "snapshot"])?)?;
+fn validate_cached_remote(client: &HerdrClient, item: &Item, machine: &str, machine_timeout: Option<f64>) -> Result<()> {
+    let Some(expected_boot_id) = item.machine_boot_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Err(HerdrError::new(format!("{} row is no longer current", machine)));
+    };
+    let response = match machine_timeout {
+        Some(timeout) => client.cli_on_with_timeout(machine, &["api", "snapshot"], timeout)?,
+        None => client.cli_on(machine, &["api", "snapshot"])?,
+    };
+    let snapshot = HerdrClient::snapshot_of(response)?;
     let live_boot_id = snapshot.get("boot_id").as_str().filter(|id| !id.is_empty());
-    if live_boot_id != item.machine_boot_id.as_deref() || !snapshot_contains_target(&snapshot, item) {
+    if live_boot_id != Some(expected_boot_id) || !snapshot_contains_target(&snapshot, item) {
         return Err(HerdrError::new(format!("{} row is no longer current", machine)));
     }
     Ok(())
@@ -1598,7 +1612,13 @@ fn validate_cached_remote(client: &HerdrClient, item: &Item, machine: &str) -> R
 /// focuses the row there. Older Herdr servers and clients lack it, so the row
 /// is focused through `herdr --machine` and a notification says where to look.
 /// That CLI cannot focus a pane by id, so a pane row lands on its tab.
-fn jump_on_machine(client: &mut HerdrClient, item: &Item, machine: &str, unvalidated: bool) -> Result<()> {
+fn jump_on_machine(
+    client: &mut HerdrClient,
+    item: &Item,
+    machine: &str,
+    unvalidated: bool,
+    machine_timeout: Option<f64>,
+) -> Result<()> {
     let pane = item.pane_id.as_deref().filter(|p| !p.is_empty() && (item.kind == KIND_AGENT || item.kind == KIND_PANE));
     let tab = item.tab_id.as_deref().filter(|t| !t.is_empty());
     let target = if item.kind == KIND_SPACE {
@@ -1614,7 +1634,7 @@ fn jump_on_machine(client: &mut HerdrClient, item: &Item, machine: &str, unvalid
         }
     }
     if unvalidated {
-        validate_cached_remote(client, item, machine)?;
+        validate_cached_remote(client, item, machine, machine_timeout)?;
     }
     let run = |args: &[&str]| client.cli_on(machine, args).map(|_| ());
     if item.kind == KIND_SPACE {
@@ -2794,7 +2814,7 @@ mod tests {
     fn jumped(t: &mut T, index: usize) -> Vec<Vec<String>> {
         t.fake.clear_calls();
         let item = t.bar.pool[index].clone();
-        jump(&mut t.bar.client, &item).expect("jump");
+        t.bar.jump(&item).expect("jump");
         t.fake.all_calls()
     }
 
@@ -2968,8 +2988,8 @@ mod tests {
         let agent = t.bar.pool.iter().find(|item| item.machine.is_some() && item.kind == KIND_AGENT).unwrap().clone();
         let space = t.bar.pool.iter().find(|item| item.machine.is_some() && item.kind == KIND_SPACE).unwrap().clone();
         t.fake.clear_calls();
-        jump(&mut t.bar.client, &agent).unwrap();
-        jump(&mut t.bar.client, &space).unwrap();
+        t.bar.jump(&agent).unwrap();
+        t.bar.jump(&space).unwrap();
         assert!(t.fake.all_calls().is_empty(), "nothing goes to this machine's server");
         let calls = std::fs::read_to_string(&log).unwrap();
         let notify = "notification show Focused on drm --body Switch to drm in the Herdr sidebar to see it.";
@@ -2998,8 +3018,8 @@ mod tests {
         let agent = t.bar.pool.iter().find(|item| item.machine.is_some() && item.kind == KIND_AGENT).unwrap().clone();
         let space = t.bar.pool.iter().find(|item| item.machine.is_some() && item.kind == KIND_SPACE).unwrap().clone();
         t.fake.clear_calls();
-        jump(&mut t.bar.client, &agent).unwrap();
-        jump(&mut t.bar.client, &space).unwrap();
+        t.bar.jump(&agent).unwrap();
+        t.bar.jump(&space).unwrap();
         let show = |id: &str| vec!["show".to_string(), "drm".into(), "boot-remote".into(), id.to_string()];
         assert_eq!(
             t.fake.all_calls(),
@@ -3112,6 +3132,45 @@ mod tests {
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains("--machine drm api snapshot"));
         assert!(calls.contains("--machine drm tab focus"));
+
+        let _ = std::fs::remove_file(&log);
+        let mut moved = testutil::snapshot();
+        moved.as_dict_mut().unwrap().insert("boot_id", Value::str("boot-old"));
+        if let Some(Value::List(agents)) = moved.as_dict_mut().unwrap().get_mut("agents") {
+            for entry in agents.iter_mut() {
+                if entry.get("pane_id").as_str() == agent.pane_id.as_deref() {
+                    entry.as_dict_mut().unwrap().insert("tab_id", Value::str("w1:t999"));
+                }
+            }
+        }
+        let moved_payload = format!(r#"{{"id": "cli:api:snapshot", "result": {{"snapshot": {}}}}}"#, pyjson::dumps(&moved, false));
+        std::fs::write(&snap_file, moved_payload).unwrap();
+        let err = b.jump(&agent).unwrap_err();
+        assert!(err.message.contains("no longer current"));
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("tab focus") && !calls.contains("agent focus"));
+
+        let mut no_boot = agent.clone();
+        no_boot.machine_boot_id = None;
+        let err = b.jump(&no_boot).unwrap_err();
+        assert!(err.message.contains("no longer current"));
+
+        let timed_cfg = Config {
+            machines: Some(crate::config::MachineSources { include: vec!["*".into()], timeout_ms: 150 }),
+            ..Config::default()
+        };
+        let mut timed_bar = Bar::new(fake.client(), timed_cfg.clone(), Recents::new(None), Theme::new(None, None, None));
+        let mut cached_timed = BTreeMap::new();
+        cached_timed.insert("drm".into(), Pool::build(&testutil::snapshot(), &timed_cfg).on_machine("drm", Some("boot-old")));
+        timed_bar.bootstrap(Ok(Pool::build(&testutil::snapshot(), &timed_cfg)), Vec::new(), cached_timed).unwrap();
+        let slow_script = dir.path().join("herdr-slow");
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 2\n").unwrap();
+        std::fs::set_permissions(&slow_script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        timed_bar.client.bin_path = slow_script.to_string_lossy().into_owned();
+        let started = std::time::Instant::now();
+        let err = timed_bar.jump(&agent).unwrap_err();
+        assert!(err.message.contains("timed out"), "unexpected err: {}", err.message);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "validation ignored timeout_ms");
     }
 
     #[cfg(unix)]
