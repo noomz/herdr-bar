@@ -3150,6 +3150,7 @@ mod tests {
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(!calls.contains("tab focus") && !calls.contains("agent focus"));
 
+        write_snap("");
         let mut no_boot = agent.clone();
         no_boot.machine_boot_id = None;
         let err = b.jump(&no_boot).unwrap_err();
