@@ -1,7 +1,7 @@
 //! The bar itself: state, key handling, and the draw loop.
 
 use crate::age::{elapsed_seconds_many, pid_for};
-use crate::client::{HerdrClient, Result, ShowTarget};
+use crate::client::{HerdrClient, HerdrError, Result, ShowTarget};
 use crate::config::Config;
 use crate::fuzzy::{match_prepared, split_query, Match, Term};
 use crate::fxhash::FxHashMap;
@@ -12,7 +12,7 @@ use crate::machines::{Arrival, Machines};
 use crate::mru::Recents;
 use crate::paint::Painter;
 use crate::pystr;
-use crate::pyjson::Value;
+use crate::pyjson::{self, Value};
 use crate::render::{self, compute_layout, scrollbar_column, Layout, Row, Tree};
 use crate::term::Terminal;
 use crate::textutil::{pad, sanitize};
@@ -227,6 +227,7 @@ pub struct Bar {
     pub machines: Option<Machines>,
     /// The last rows each machine gave, kept while it does not answer.
     remote: BTreeMap<String, Pool>,
+    unvalidated_remote: HashSet<String>,
     /// Machines whose last fetch failed, so each failure is told once.
     unavailable: HashSet<String>,
     dirty: bool,
@@ -276,6 +277,7 @@ impl Bar {
             last_refresh: 0.0,
             machines: None,
             remote: BTreeMap::new(),
+            unvalidated_remote: HashSet::new(),
             unavailable: HashSet::new(),
             dirty: true,
             list_top: 2,
@@ -302,8 +304,10 @@ impl Bar {
     ///
     /// The caller fetches the snapshot and builds its rows itself, so that
     /// work can overlap the rest of startup.
-    pub fn bootstrap(&mut self, pool: Result<Pool>, answer: Vec<u8>) -> Result<()> {
+    pub fn bootstrap(&mut self, pool: Result<Pool>, answer: Vec<u8>, remote: BTreeMap<String, Pool>) -> Result<()> {
         let pool = pool?;
+        self.unvalidated_remote = remote.keys().cloned().collect();
+        self.remote = remote;
         self.snapshot_answer = answer;
         self.install(pool, false);
         if self.config.select_current {
@@ -406,7 +410,20 @@ impl Bar {
     /// keeps its last rows, and says so once until it answers again.
     pub fn receive(&mut self, arrival: Arrival) {
         match arrival {
+            Arrival::Labels(labels) => {
+                let before = self.remote.len();
+                self.remote.retain(|label, _| labels.iter().any(|l| l == label));
+                self.unvalidated_remote.retain(|label| labels.iter().any(|l| l == label));
+                self.unavailable.retain(|label| labels.iter().any(|l| l == label));
+                if self.remote.len() != before {
+                    let keep = if self.rows.is_empty() { None } else { Some(self.selected_item().key.clone()) };
+                    let local = self.take_local();
+                    self.place(local);
+                    self.rebuild(keep);
+                }
+            }
             Arrival::Rows(label, Ok(pool)) => {
+                self.unvalidated_remote.remove(&label);
                 self.unavailable.remove(&label);
                 let keep = if self.rows.is_empty() { None } else { Some(self.selected_item().key.clone()) };
                 self.remote.insert(label, pool);
@@ -418,6 +435,10 @@ impl Bar {
                 if self.unavailable.insert(label.clone()) {
                     self.flash(format!("{} unavailable", label));
                 }
+            }
+            Arrival::Unchanged(label) => {
+                self.unvalidated_remote.remove(&label);
+                self.unavailable.remove(&label);
             }
             Arrival::Preview(key, text) => {
                 self.preview_cache.insert(key, (monotonic(), preview_body(&text)));
@@ -1346,6 +1367,12 @@ impl Bar {
 
     // -- main loop ----------------------------------------------------------
 
+    pub fn jump(&mut self, item: &Item) -> Result<()> {
+        let unvalidated = item.machine.as_deref().is_some_and(|label| self.unvalidated_remote.contains(label));
+        let machine_timeout = self.config.machines.as_ref().map(|m| m.timeout_ms as f64 / 1000.0);
+        jump_checked(&mut self.client, item, unvalidated, machine_timeout)
+    }
+
     pub fn run(&mut self, terminal: &mut Terminal) -> Option<usize> {
         let mut decoder = KeyDecoder::new();
         self.draw(terminal);
@@ -1365,6 +1392,14 @@ impl Bar {
                     Some(Outcome::Confirm) => return if self.rows.is_empty() { None } else { Some(self.rows[self.selected].item) },
                     None => {}
                 }
+                if terminal.take_resize() {
+                    self.invalidate();
+                }
+                self.pump_machines();
+                if self.dirty {
+                    self.draw(terminal);
+                }
+                continue;
             } else if let Some(deadline) = escape_deadline {
                 if monotonic() >= deadline {
                     escape_deadline = None;
@@ -1500,10 +1535,9 @@ pub fn run_action(client: &mut HerdrClient, item: &Item, popup: bool) -> Result<
     Ok(())
 }
 
-/// Focus whatever the row points at.
-pub fn jump(client: &mut HerdrClient, item: &Item) -> Result<()> {
+fn jump_checked(client: &mut HerdrClient, item: &Item, unvalidated: bool, machine_timeout: Option<f64>) -> Result<()> {
     if let Some(machine) = item.machine.as_deref() {
-        return jump_on_machine(client, item, machine);
+        return jump_on_machine(client, item, machine, unvalidated, machine_timeout);
     }
     if item.kind == KIND_SPACE {
         return client.focus_workspace(&item.workspace_id);
@@ -1521,13 +1555,70 @@ pub fn jump(client: &mut HerdrClient, item: &Item) -> Result<()> {
     Ok(())
 }
 
+fn snapshot_contains_target(snapshot: &Value, item: &Item) -> bool {
+    let field_eq = |entry: &Value, key: &str, wanted: &str| {
+        let value = entry.get(key);
+        value.truthy() && pyjson::py_str(value) == wanted
+    };
+    let has_id = |list: &str, key: &str, wanted: &str| {
+        snapshot.get(list).list_or_empty().iter().any(|entry| field_eq(entry, key, wanted))
+    };
+    if item.kind == KIND_SPACE {
+        return has_id("workspaces", "workspace_id", &item.workspace_id);
+    }
+    if let Some(pane_id) = item.pane_id.as_deref().filter(|p| !p.is_empty()) {
+        let list = if item.kind == KIND_AGENT {
+            Some("agents")
+        } else if item.kind == KIND_PANE {
+            Some("panes")
+        } else {
+            None
+        };
+        if let Some(list) = list {
+            let Some(entry) = snapshot.get(list).list_or_empty().iter().find(|entry| field_eq(entry, "pane_id", pane_id)) else {
+                return false;
+            };
+            if let Some(tab_id) = item.tab_id.as_deref().filter(|t| !t.is_empty()) {
+                return field_eq(entry, "tab_id", tab_id) && has_id("tabs", "tab_id", tab_id);
+            }
+            return true;
+        }
+    }
+    if let Some(tab_id) = item.tab_id.as_deref().filter(|t| !t.is_empty()) {
+        return has_id("tabs", "tab_id", tab_id);
+    }
+    false
+}
+
+fn validate_cached_remote(client: &HerdrClient, item: &Item, machine: &str, machine_timeout: Option<f64>) -> Result<()> {
+    let Some(expected_boot_id) = item.machine_boot_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Err(HerdrError::new(format!("{} row is no longer current", machine)));
+    };
+    let response = match machine_timeout {
+        Some(timeout) => client.cli_on_with_timeout(machine, &["api", "snapshot"], timeout)?,
+        None => client.cli_on(machine, &["api", "snapshot"])?,
+    };
+    let snapshot = HerdrClient::snapshot_of(response)?;
+    let live_boot_id = snapshot.get("boot_id").as_str().filter(|id| !id.is_empty());
+    if live_boot_id != Some(expected_boot_id) || !snapshot_contains_target(&snapshot, item) {
+        return Err(HerdrError::new(format!("{} row is no longer current", machine)));
+    }
+    Ok(())
+}
+
 /// `jump` for a row on another machine.
 ///
 /// A Herdr with `machine.show` switches the client to that machine and
 /// focuses the row there. Older Herdr servers and clients lack it, so the row
 /// is focused through `herdr --machine` and a notification says where to look.
 /// That CLI cannot focus a pane by id, so a pane row lands on its tab.
-fn jump_on_machine(client: &mut HerdrClient, item: &Item, machine: &str) -> Result<()> {
+fn jump_on_machine(
+    client: &mut HerdrClient,
+    item: &Item,
+    machine: &str,
+    unvalidated: bool,
+    machine_timeout: Option<f64>,
+) -> Result<()> {
     let pane = item.pane_id.as_deref().filter(|p| !p.is_empty() && (item.kind == KIND_AGENT || item.kind == KIND_PANE));
     let tab = item.tab_id.as_deref().filter(|t| !t.is_empty());
     let target = if item.kind == KIND_SPACE {
@@ -1536,9 +1627,14 @@ fn jump_on_machine(client: &mut HerdrClient, item: &Item, machine: &str) -> Resu
         pane.map(ShowTarget::Pane).or(tab.map(ShowTarget::Tab))
     };
     if let Some(target) = target {
-        if client.show_machine(machine, item.machine_boot_id.as_deref(), target).is_ok() {
+        if (!unvalidated || item.machine_boot_id.is_some())
+            && client.show_machine(machine, item.machine_boot_id.as_deref(), target).is_ok()
+        {
             return Ok(());
         }
+    }
+    if unvalidated {
+        validate_cached_remote(client, item, machine, machine_timeout)?;
     }
     let run = |args: &[&str]| client.cli_on(machine, args).map(|_| ());
     if item.kind == KIND_SPACE {
@@ -1903,7 +1999,7 @@ mod tests {
         let mut client = fake.client();
         let pool = client.snapshot().map(|snapshot| Pool::build(&snapshot, &config));
         let mut bar = Bar::new(client, config, recents, Theme::new(None, None, None));
-        bar.bootstrap(pool, Vec::new()).expect("bootstrap");
+        bar.bootstrap(pool, Vec::new(), BTreeMap::new()).expect("bootstrap");
         T { bar, fake, _env: env }
     }
 
@@ -1923,7 +2019,7 @@ mod tests {
         let pool = client.snapshot().map(|snapshot| Pool::build(&snapshot, &config));
         let mut bar = Bar::new(client, config, Recents::new(None), Theme::new(None, None, None));
         bar.actions = actions;
-        bar.bootstrap(pool, Vec::new()).expect("bootstrap");
+        bar.bootstrap(pool, Vec::new(), BTreeMap::new()).expect("bootstrap");
         T { bar, fake, _env: env }
     }
 
@@ -2718,7 +2814,7 @@ mod tests {
     fn jumped(t: &mut T, index: usize) -> Vec<Vec<String>> {
         t.fake.clear_calls();
         let item = t.bar.pool[index].clone();
-        jump(&mut t.bar.client, &item).expect("jump");
+        t.bar.jump(&item).expect("jump");
         t.fake.all_calls()
     }
 
@@ -2892,8 +2988,8 @@ mod tests {
         let agent = t.bar.pool.iter().find(|item| item.machine.is_some() && item.kind == KIND_AGENT).unwrap().clone();
         let space = t.bar.pool.iter().find(|item| item.machine.is_some() && item.kind == KIND_SPACE).unwrap().clone();
         t.fake.clear_calls();
-        jump(&mut t.bar.client, &agent).unwrap();
-        jump(&mut t.bar.client, &space).unwrap();
+        t.bar.jump(&agent).unwrap();
+        t.bar.jump(&space).unwrap();
         assert!(t.fake.all_calls().is_empty(), "nothing goes to this machine's server");
         let calls = std::fs::read_to_string(&log).unwrap();
         let notify = "notification show Focused on drm --body Switch to drm in the Herdr sidebar to see it.";
@@ -2922,8 +3018,8 @@ mod tests {
         let agent = t.bar.pool.iter().find(|item| item.machine.is_some() && item.kind == KIND_AGENT).unwrap().clone();
         let space = t.bar.pool.iter().find(|item| item.machine.is_some() && item.kind == KIND_SPACE).unwrap().clone();
         t.fake.clear_calls();
-        jump(&mut t.bar.client, &agent).unwrap();
-        jump(&mut t.bar.client, &space).unwrap();
+        t.bar.jump(&agent).unwrap();
+        t.bar.jump(&space).unwrap();
         let show = |id: &str| vec!["show".to_string(), "drm".into(), "boot-remote".into(), id.to_string()];
         assert_eq!(
             t.fake.all_calls(),
@@ -2938,6 +3034,169 @@ mod tests {
         let t = bar();
         assert!(t.bar.machines.is_none());
         assert!(t.bar.pool.iter().all(|item| item.machine.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_with_cached_remote_makes_remote_rows_immediately_searchable() {
+        let fake = Fake::new(testutil::snapshot());
+        let client = fake.client();
+        let config = Config::default();
+        let mut b = Bar::new(client, config.clone(), Recents::new(None), Theme::new(None, None, None));
+        let mut cached = BTreeMap::new();
+        cached.insert("omarchy".into(), Pool::build(&testutil::snapshot(), &config).on_machine("omarchy", Some("boot-remote")));
+        let local = Pool::build(&testutil::snapshot(), &config);
+        b.bootstrap(Ok(local), Vec::new(), cached).unwrap();
+        assert!(on(&b, "omarchy") > 0);
+        b.set_query("omarchy".into(), None);
+        assert!(!b.rows.is_empty());
+        assert!(b.rows.iter().all(|row| b.pool[row.item].machine.as_deref() == Some("omarchy")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn labels_arrival_prunes_removed_machines_from_remote_and_pool() {
+        let mut t = bar();
+        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("omarchy"));
+        let drm_rows = on(&t.bar, "drm");
+        assert!(drm_rows > 0 && on(&t.bar, "omarchy") > 0);
+
+        t.bar.receive(Arrival::Labels(vec!["drm".into()]));
+        assert_eq!(on(&t.bar, "drm"), drm_rows);
+        assert_eq!(on(&t.bar, "omarchy"), 0);
+        assert!(!t.bar.remote.contains_key("omarchy"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_arrival_clears_unavailable_without_disturbing_rows() {
+        let mut t = bar();
+        t.bar.receive(remote("drm"));
+        let rows_before: Vec<String> = t.bar.rows.iter().map(|row| t.bar.pool[row.item].key.clone()).collect();
+        t.bar.receive(Arrival::Rows("drm".into(), Err("timed out".into())));
+        assert_eq!(t.bar.status.as_deref(), Some("drm unavailable"));
+        t.bar.status = None;
+
+        t.bar.receive(Arrival::Unchanged("drm".into()));
+        let rows_after: Vec<String> = t.bar.rows.iter().map(|row| t.bar.pool[row.item].key.clone()).collect();
+        assert_eq!(rows_after, rows_before);
+
+        t.bar.receive(Arrival::Rows("drm".into(), Err("timed out".into())));
+        assert_eq!(t.bar.status.as_deref(), Some("drm unavailable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unvalidated_cached_remote_refuses_cli_focus_after_boot_change_and_allows_matching_live_target() {
+        let fake = Fake::new(testutil::snapshot());
+        let config = Config::default();
+        let mut b = Bar::new(fake.client(), config.clone(), Recents::new(None), Theme::new(None, None, None));
+        let mut cached = BTreeMap::new();
+        cached.insert("drm".into(), Pool::build(&testutil::snapshot(), &config).on_machine("drm", Some("boot-old")));
+        b.bootstrap(Ok(Pool::build(&testutil::snapshot(), &config)), Vec::new(), cached).unwrap();
+
+        let dir = testutil::TempDir::new();
+        let log = dir.path().join("calls");
+        let snap_file = dir.path().join("snap.json");
+        let write_snap = |boot_id: &str| {
+            let mut snap = testutil::snapshot();
+            snap.as_dict_mut().unwrap().insert("boot_id", Value::str(boot_id));
+            let payload = format!(r#"{{"id": "cli:api:snapshot", "result": {{"snapshot": {}}}}}"#, pyjson::dumps(&snap, false));
+            std::fs::write(&snap_file, payload).unwrap();
+        };
+        let script = dir.path().join("herdr");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$3\" = \"api\" ]; then\n  cat '{}'\nelse\n  printf '{{\"id\":\"1\",\"result\":{{}}}}\\n'\nfi\n",
+                log.display(),
+                snap_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        b.client.bin_path = script.to_string_lossy().into_owned();
+
+        let agent = b.pool.iter().find(|item| item.machine.as_deref() == Some("drm") && item.kind == KIND_AGENT).unwrap().clone();
+
+        write_snap("boot-new");
+        let err = b.jump(&agent).unwrap_err();
+        assert!(err.message.contains("no longer current"), "unexpected err: {}", err.message);
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("tab focus") && !calls.contains("agent focus"), "stale target must not focus: {}", calls);
+
+        let _ = std::fs::remove_file(&log);
+        write_snap("boot-old");
+        b.jump(&agent).unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("--machine drm api snapshot"));
+        assert!(calls.contains("--machine drm tab focus"));
+
+        let _ = std::fs::remove_file(&log);
+        let mut moved = testutil::snapshot();
+        moved.as_dict_mut().unwrap().insert("boot_id", Value::str("boot-old"));
+        if let Some(Value::List(agents)) = moved.as_dict_mut().unwrap().get_mut("agents") {
+            for entry in agents.iter_mut() {
+                if entry.get("pane_id").as_str() == agent.pane_id.as_deref() {
+                    entry.as_dict_mut().unwrap().insert("tab_id", Value::str("w1:t999"));
+                }
+            }
+        }
+        let moved_payload = format!(r#"{{"id": "cli:api:snapshot", "result": {{"snapshot": {}}}}}"#, pyjson::dumps(&moved, false));
+        std::fs::write(&snap_file, moved_payload).unwrap();
+        let err = b.jump(&agent).unwrap_err();
+        assert!(err.message.contains("no longer current"));
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(!calls.contains("tab focus") && !calls.contains("agent focus"));
+
+        write_snap("");
+        let mut no_boot = agent.clone();
+        no_boot.machine_boot_id = None;
+        let err = b.jump(&no_boot).unwrap_err();
+        assert!(err.message.contains("no longer current"));
+
+        let timed_cfg = Config {
+            machines: Some(crate::config::MachineSources { include: vec!["*".into()], timeout_ms: 150 }),
+            ..Config::default()
+        };
+        let mut timed_bar = Bar::new(fake.client(), timed_cfg.clone(), Recents::new(None), Theme::new(None, None, None));
+        let mut cached_timed = BTreeMap::new();
+        cached_timed.insert("drm".into(), Pool::build(&testutil::snapshot(), &timed_cfg).on_machine("drm", Some("boot-old")));
+        timed_bar.bootstrap(Ok(Pool::build(&testutil::snapshot(), &timed_cfg)), Vec::new(), cached_timed).unwrap();
+        let slow_script = dir.path().join("herdr-slow");
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 2\n").unwrap();
+        std::fs::set_permissions(&slow_script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        timed_bar.client.bin_path = slow_script.to_string_lossy().into_owned();
+        let started = std::time::Instant::now();
+        let err = timed_bar.jump(&agent).unwrap_err();
+        assert!(err.message.contains("timed out"), "unexpected err: {}", err.message);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "validation ignored timeout_ms");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unvalidated_cached_remote_uses_boot_id_show_machine_without_cli_validation() {
+        let fake = Fake::new(testutil::snapshot());
+        fake.set(|s| s.machine_show = true);
+        let config = Config::default();
+        let mut b = Bar::new(fake.client(), config.clone(), Recents::new(None), Theme::new(None, None, None));
+        let mut cached = BTreeMap::new();
+        cached.insert("drm".into(), Pool::build(&testutil::snapshot(), &config).on_machine("drm", Some("boot-remote")));
+        b.bootstrap(Ok(Pool::build(&testutil::snapshot(), &config)), Vec::new(), cached).unwrap();
+
+        let dir = testutil::TempDir::new();
+        let log = dir.path().join("calls");
+        let script = dir.path().join("herdr");
+        std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", log.display())).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        b.client.bin_path = script.to_string_lossy().into_owned();
+
+        let agent = b.pool.iter().find(|item| item.machine.as_deref() == Some("drm") && item.kind == KIND_AGENT).unwrap().clone();
+        fake.clear_calls();
+        b.jump(&agent).unwrap();
+        assert_eq!(fake.all_calls(), vec![vec!["show", "drm", "boot-remote", agent.pane_id.as_deref().unwrap()]]);
+        assert!(!log.exists());
     }
 
     // -- CloseTest --------------------------------------------------------------
