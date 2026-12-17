@@ -39,8 +39,12 @@ fn out(text: &str) {
     let _ = stdout.flush();
 }
 
+pub fn state_dir() -> Option<PathBuf> {
+    std::env::var_os("HERDR_PLUGIN_STATE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
 pub fn state_path() -> Option<PathBuf> {
-    let state_dir = std::env::var_os("HERDR_PLUGIN_STATE_DIR").filter(|v| !v.is_empty())?;
+    let state_dir = state_dir()?;
     // os.path.join, which keeps the directory exactly as given.
     let mut text = state_dir.to_string_lossy().into_owned();
     let separator = if cfg!(windows) { ['\\', '/'] } else { ['/', '/'] };
@@ -229,8 +233,7 @@ pub fn main(args: Vec<String>) -> i32 {
         icons::prefetch();
     }
     let fetch_config = config.clone();
-    // Other machines answer over SSH: started now, merged as they arrive.
-    let machines = Machines::start(&config);
+    let started_machines = Machines::start(&config, state_dir().map(|dir| dir.join("machines")));
     // The plugin actions, when asked for, are a third read of their own.
     let actions = config.actions.then(|| {
         let mut client = client.clone();
@@ -269,11 +272,17 @@ pub fn main(args: Vec<String>) -> i32 {
     // rows one by one would only delay the exit (Bar owns nothing to flush).
     let mut bar = std::mem::ManuallyDrop::new(Bar::new(client, config, Recents::new(None), theme));
     std::mem::swap(&mut bar.recents, &mut recents);
-    bar.machines = machines;
+    let cached_remote = match started_machines {
+        Some((machines, cached_remote)) => {
+            bar.machines = Some(machines);
+            cached_remote
+        }
+        None => std::collections::BTreeMap::new(),
+    };
     if let Some(actions) = actions {
         bar.actions = actions.join().unwrap_or_default();
     }
-    if let Err(error) = bar.bootstrap(pool, answer) {
+    if let Err(error) = bar.bootstrap(pool, answer, cached_remote) {
         return fail(&error.message);
     }
 

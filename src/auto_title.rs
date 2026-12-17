@@ -2364,7 +2364,7 @@ mod tests {
         let snapshot = t.fake.state.lock().unwrap().snapshot.clone();
         let pool = crate::app::Pool::build(&snapshot, &config);
         let mut bar = crate::app::Bar::new(popup, config, crate::mru::Recents::new(None), crate::theme::Theme::new(None, None, None));
-        bar.bootstrap(Ok(pool), Vec::new()).unwrap();
+        bar.bootstrap(Ok(pool), Vec::new(), std::collections::BTreeMap::new()).unwrap();
         assert!(t.calls().is_empty());
         // A fresh AutoTitles reading the real roots: CLAUDE_CONFIG_DIR.
         t.titles = AutoTitles::new();

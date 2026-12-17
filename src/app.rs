@@ -302,8 +302,9 @@ impl Bar {
     ///
     /// The caller fetches the snapshot and builds its rows itself, so that
     /// work can overlap the rest of startup.
-    pub fn bootstrap(&mut self, pool: Result<Pool>, answer: Vec<u8>) -> Result<()> {
+    pub fn bootstrap(&mut self, pool: Result<Pool>, answer: Vec<u8>, remote: BTreeMap<String, Pool>) -> Result<()> {
         let pool = pool?;
+        self.remote = remote;
         self.snapshot_answer = answer;
         self.install(pool, false);
         if self.config.select_current {
@@ -406,6 +407,17 @@ impl Bar {
     /// keeps its last rows, and says so once until it answers again.
     pub fn receive(&mut self, arrival: Arrival) {
         match arrival {
+            Arrival::Labels(labels) => {
+                let before = self.remote.len();
+                self.remote.retain(|label, _| labels.iter().any(|l| l == label));
+                self.unavailable.retain(|label| labels.iter().any(|l| l == label));
+                if self.remote.len() != before {
+                    let keep = if self.rows.is_empty() { None } else { Some(self.selected_item().key.clone()) };
+                    let local = self.take_local();
+                    self.place(local);
+                    self.rebuild(keep);
+                }
+            }
             Arrival::Rows(label, Ok(pool)) => {
                 self.unavailable.remove(&label);
                 let keep = if self.rows.is_empty() { None } else { Some(self.selected_item().key.clone()) };
@@ -418,6 +430,9 @@ impl Bar {
                 if self.unavailable.insert(label.clone()) {
                     self.flash(format!("{} unavailable", label));
                 }
+            }
+            Arrival::Unchanged(label) => {
+                self.unavailable.remove(&label);
             }
             Arrival::Preview(key, text) => {
                 self.preview_cache.insert(key, (monotonic(), preview_body(&text)));
@@ -1365,6 +1380,14 @@ impl Bar {
                     Some(Outcome::Confirm) => return if self.rows.is_empty() { None } else { Some(self.rows[self.selected].item) },
                     None => {}
                 }
+                if terminal.take_resize() {
+                    self.invalidate();
+                }
+                self.pump_machines();
+                if self.dirty {
+                    self.draw(terminal);
+                }
+                continue;
             } else if let Some(deadline) = escape_deadline {
                 if monotonic() >= deadline {
                     escape_deadline = None;
@@ -1903,7 +1926,7 @@ mod tests {
         let mut client = fake.client();
         let pool = client.snapshot().map(|snapshot| Pool::build(&snapshot, &config));
         let mut bar = Bar::new(client, config, recents, Theme::new(None, None, None));
-        bar.bootstrap(pool, Vec::new()).expect("bootstrap");
+        bar.bootstrap(pool, Vec::new(), BTreeMap::new()).expect("bootstrap");
         T { bar, fake, _env: env }
     }
 
@@ -1923,7 +1946,7 @@ mod tests {
         let pool = client.snapshot().map(|snapshot| Pool::build(&snapshot, &config));
         let mut bar = Bar::new(client, config, Recents::new(None), Theme::new(None, None, None));
         bar.actions = actions;
-        bar.bootstrap(pool, Vec::new()).expect("bootstrap");
+        bar.bootstrap(pool, Vec::new(), BTreeMap::new()).expect("bootstrap");
         T { bar, fake, _env: env }
     }
 
@@ -2938,6 +2961,56 @@ mod tests {
         let t = bar();
         assert!(t.bar.machines.is_none());
         assert!(t.bar.pool.iter().all(|item| item.machine.is_none()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bootstrap_with_cached_remote_makes_remote_rows_immediately_searchable() {
+        let fake = Fake::new(testutil::snapshot());
+        let client = fake.client();
+        let config = Config::default();
+        let mut b = Bar::new(client, config.clone(), Recents::new(None), Theme::new(None, None, None));
+        let mut cached = BTreeMap::new();
+        cached.insert("omarchy".into(), Pool::build(&testutil::snapshot(), &config).on_machine("omarchy", Some("boot-remote")));
+        let local = Pool::build(&testutil::snapshot(), &config);
+        b.bootstrap(Ok(local), Vec::new(), cached).unwrap();
+        assert!(on(&b, "omarchy") > 0);
+        b.set_query("omarchy".into(), None);
+        assert!(!b.rows.is_empty());
+        assert!(b.rows.iter().all(|row| b.pool[row.item].machine.as_deref() == Some("omarchy")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn labels_arrival_prunes_removed_machines_from_remote_and_pool() {
+        let mut t = bar();
+        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("omarchy"));
+        let drm_rows = on(&t.bar, "drm");
+        assert!(drm_rows > 0 && on(&t.bar, "omarchy") > 0);
+
+        t.bar.receive(Arrival::Labels(vec!["drm".into()]));
+        assert_eq!(on(&t.bar, "drm"), drm_rows);
+        assert_eq!(on(&t.bar, "omarchy"), 0);
+        assert!(!t.bar.remote.contains_key("omarchy"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_arrival_clears_unavailable_without_disturbing_rows() {
+        let mut t = bar();
+        t.bar.receive(remote("drm"));
+        let rows_before: Vec<String> = t.bar.rows.iter().map(|row| t.bar.pool[row.item].key.clone()).collect();
+        t.bar.receive(Arrival::Rows("drm".into(), Err("timed out".into())));
+        assert_eq!(t.bar.status.as_deref(), Some("drm unavailable"));
+        t.bar.status = None;
+
+        t.bar.receive(Arrival::Unchanged("drm".into()));
+        let rows_after: Vec<String> = t.bar.rows.iter().map(|row| t.bar.pool[row.item].key.clone()).collect();
+        assert_eq!(rows_after, rows_before);
+
+        t.bar.receive(Arrival::Rows("drm".into(), Err("timed out".into())));
+        assert_eq!(t.bar.status.as_deref(), Some("drm unavailable"));
     }
 
     // -- CloseTest --------------------------------------------------------------

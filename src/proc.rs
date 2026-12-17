@@ -16,11 +16,21 @@ pub enum RunError {
     Timeout,
 }
 
+/// Serializes `Command::spawn` on Unix so a second thread cannot fork between
+/// `pipe()` and setting `FD_CLOEXEC` (macOS does those in two steps) and
+/// inherit another child's pipes.
+#[cfg(unix)]
+static SPAWN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Run to completion or until `timeout` seconds pass, collecting both pipes.
 pub fn run(argv: &[String], timeout: f64) -> Result<Output, RunError> {
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(RunError::Spawn)?;
+    let mut child = {
+        #[cfg(unix)]
+        let _guard = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        command.spawn().map_err(RunError::Spawn)?
+    };
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     // Drain stderr on a thread so a chatty program cannot fill the pipe and
@@ -143,6 +153,41 @@ mod tests {
         let Ok(output) = run(&argv, 30.0) else { panic!("run failed") };
         assert_eq!(output.stdout, b"hi\n");
         assert_eq!(output.stderr, b"err\n");
+        assert!(output.success);
+    }
+
+    #[test]
+    fn slow_concurrent_child_does_not_stall_fast_children() {
+        use std::sync::{Arc, Barrier};
+
+        let fast_count = 6;
+        let barrier = Arc::new(Barrier::new(fast_count + 1));
+        let slow_barrier = Arc::clone(&barrier);
+        let slow = std::thread::spawn(move || {
+            let argv: Vec<String> = ["sh", "-c", "sleep 1.5"].iter().map(|s| s.to_string()).collect();
+            slow_barrier.wait();
+            run(&argv, 5.0)
+        });
+        let fasts: Vec<_> = (0..fast_count)
+            .map(|_| {
+                let b = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let argv: Vec<String> = ["sh", "-c", "echo fast"].iter().map(|s| s.to_string()).collect();
+                    b.wait();
+                    let started = Instant::now();
+                    let out = run(&argv, 5.0);
+                    (out, started.elapsed())
+                })
+            })
+            .collect();
+        for handle in fasts {
+            let (result, elapsed) = handle.join().expect("fast thread panicked");
+            let Ok(output) = result else { panic!("fast run failed") };
+            assert_eq!(output.stdout, b"fast\n");
+            assert!(output.success);
+            assert!(elapsed < Duration::from_millis(900), "fast child stalled for {:?}", elapsed);
+        }
+        let Ok(output) = slow.join().expect("slow thread panicked") else { panic!("slow run failed") };
         assert!(output.success);
     }
 }
