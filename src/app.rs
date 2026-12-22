@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::fuzzy::{match_prepared, split_query, Match, Term};
 use crate::fxhash::FxHashMap;
 use crate::icons;
-use crate::items::{build_action_items, build_items, build_pane_items, Item, KIND_ACTION, KIND_AGENT, KIND_PANE, KIND_SPACE, KIND_TAB, PLATFORM};
+use crate::items::{build_action_items, build_items, build_pane_items, mark_repeats, Item, KIND_ACTION, KIND_AGENT, KIND_PANE, KIND_SPACE, KIND_TAB, PLATFORM};
 use crate::keys::{Event, KeyDecoder, MouseKind};
 use crate::machines::{Arrival, Machines};
 use crate::mru::Recents;
@@ -167,7 +167,9 @@ impl Pool {
             items.retain(|item| item.kind != KIND_SPACE);
         }
         let item_count = items.len();
-        items.extend(build_pane_items(snapshot));
+        let mut panes = build_pane_items(snapshot);
+        mark_repeats(&mut panes, &items, snapshot);
+        items.extend(panes);
         Pool { workspace_count, items, item_count }
     }
 
@@ -579,7 +581,7 @@ impl Bar {
         let source: Vec<usize> = match self.scope {
             "pane" => (self.item_count..self.pane_end).collect(),
             "action" => (self.pane_end..self.pool.len()).collect(),
-            "all" => (0..self.pool.len()).collect(),
+            "all" => (0..self.pool.len()).filter(|&i| !self.pool[i].repeat).collect(),
             _ => (0..self.item_count).collect(),
         };
         let candidates: Vec<usize> = source.into_iter().filter(|&i| self.in_scope(&self.pool[i])).collect();
@@ -1356,7 +1358,7 @@ impl Bar {
         let total = match self.scope {
             "pane" => self.pane_items().len(),
             "action" => self.action_items().len(),
-            "all" => self.pool.len(),
+            "all" => self.pool.iter().filter(|item| !item.repeat).count(),
             _ => self.items().len(),
         };
         // Headings the tree adds to give a match its place are not matches.
@@ -2103,6 +2105,73 @@ mod tests {
         t.bar.set_query("server logs".into(), None);
         assert_eq!(titles(&t.bar)[0], "server logs");
         assert_eq!(row_item(&t.bar, 0).kind, KIND_PANE);
+    }
+
+    /// The fixture session with a name on the pane `pane_id`, and the label
+    /// `tab` on the tab at `tab_index`.
+    #[cfg(unix)]
+    fn named_pane(pane_id: &str, name: &str, tab_index: usize, tab: &str) -> Value {
+        let mut snapshot = testutil::snapshot();
+        let root = snapshot.as_dict_mut().unwrap();
+        let Some(Value::List(panes)) = root.get_mut("panes") else { panic!("no panes") };
+        for pane in panes.iter_mut().filter(|pane| pane.get("pane_id").as_str() == Some(pane_id)) {
+            pane.as_dict_mut().unwrap().insert("label", Value::str(name));
+        }
+        let Some(Value::List(tabs)) = root.get_mut("tabs") else { panic!("no tabs") };
+        tabs[tab_index].as_dict_mut().unwrap().insert("label", Value::str(tab));
+        snapshot
+    }
+
+    #[cfg(unix)]
+    fn kinds_on(bar: &Bar, pane_id: &str) -> Vec<&'static str> {
+        let on_pane = |item: &&Item| item.pane_id.as_deref() == Some(pane_id);
+        bar.rows.iter().map(|row| &bar.pool[row.item]).filter(on_pane).map(|item| item.kind).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_named_like_its_agent_row_is_listed_once() {
+        // The second label carries the status prefix the watcher adds.
+        for tab in ["pi-ext", "◐ pi-ext"] {
+            let mut t = bar_with(named_pane("w1:p2", "Pi-Ext", 1, tab), Config::default(), Recents::new(None));
+            assert_eq!(kinds_on(&t.bar, "w1:p2"), vec![KIND_AGENT], "tab {tab}");
+            let footer = t.bar.footer(110);
+            assert!(!footer.contains('/'), "a hidden repeat is not a filtered row: {footer}");
+            t.bar.set_query("pi-ext".into(), None);
+            assert_eq!(kinds_on(&t.bar, "w1:p2"), vec![KIND_AGENT], "tab {tab}, searching");
+            t.bar.set_query(String::new(), None);
+            t.bar.insert("%", false);
+            assert_eq!(kinds_on(&t.bar, "w1:p2"), vec![KIND_PANE], "tab {tab}, panes only");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_named_like_its_shell_tab_is_listed_once_when_it_is_the_only_pane() {
+        let t = bar_with(named_pane("w1:p6", "logs", 5, "logs"), Config::default(), Recents::new(None));
+        assert_eq!(kinds_on(&t.bar, "w1:p6"), vec![KIND_TAB]);
+        // In a split the tab row focuses the tab, not this pane.
+        let t = { drop(t); bar_with(named_pane("w1:p1", "server", 0, "server"), Config::default(), Recents::new(None)) };
+        assert_eq!(kinds_on(&t.bar, "w1:p1").len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_with_its_own_name_keeps_its_row() {
+        let t = bar_with(named_pane("w1:p2", "reviewer", 1, "pi-ext"), Config::default(), Recents::new(None));
+        let mut kinds = kinds_on(&t.bar, "w1:p2");
+        kinds.sort();
+        assert_eq!(kinds, vec![KIND_AGENT, KIND_PANE]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_remote_pane_named_like_its_agent_row_is_listed_once() {
+        let mut t = bar();
+        let pool = Pool::build(&named_pane("w1:p2", "pi-ext", 1, "pi-ext"), &Config::default());
+        t.bar.receive(Arrival::Rows("drm".into(), Ok(pool.on_machine("drm", Some("boot-remote")))));
+        t.bar.set_query("pi-ext".into(), None);
+        assert_eq!(kinds_on(&t.bar, "w1:p2"), vec![KIND_AGENT]);
     }
 
     #[cfg(unix)]

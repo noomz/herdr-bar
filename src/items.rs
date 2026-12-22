@@ -68,6 +68,8 @@ pub struct Item {
     /// That machine's server boot id, which every client knows it by,
     /// whatever label each server saved it under.
     pub machine_boot_id: Option<String>,
+    /// A pane row that another row already stands for (see `mark_repeats`).
+    pub repeat: bool,
 }
 
 pub struct ItemInit {
@@ -140,6 +142,7 @@ impl Item {
             plugin_action: None,
             machine: None,
             machine_boot_id: None,
+            repeat: false,
         }
     }
 
@@ -618,6 +621,38 @@ pub fn build_pane_items(snapshot: &Value) -> Vec<Item> {
         }
         items
     })
+}
+
+/// Mark the pane rows that say and do the same as a row in `items`: an agent
+/// row for the same pane, or the row of a tab with no other pane, under the
+/// same name. A tab row in a split only focuses the tab, so there the pane
+/// row still leads somewhere else.
+pub fn mark_repeats(panes: &mut [Item], items: &[Item], snapshot: &Value) {
+    if panes.is_empty() {
+        return;
+    }
+    let mut panes_in_tab: FxHashMap<String, usize> = FxHashMap::default();
+    for tab_id in snapshot.get("panes").list_or_empty().iter().filter_map(|pane| id_of(pane.get("tab_id"))) {
+        *panes_in_tab.entry(tab_id).or_default() += 1;
+    }
+    let mut agents: FxHashMap<&str, &str> = FxHashMap::default();
+    let mut tabs: FxHashMap<&str, &str> = FxHashMap::default();
+    for item in items {
+        match (item.kind, item.pane_id.as_deref(), item.tab_id.as_deref()) {
+            (KIND_AGENT, Some(pane_id), _) => {
+                agents.insert(pane_id, &item.title);
+            }
+            (KIND_TAB, _, Some(tab_id)) if panes_in_tab.get(tab_id) == Some(&1) => {
+                tabs.insert(tab_id, &item.title);
+            }
+            _ => {}
+        }
+    }
+    for pane in panes {
+        let agent = pane.pane_id.as_deref().and_then(|id| agents.get(id));
+        let title = agent.or_else(|| pane.tab_id.as_deref().and_then(|id| tabs.get(id)));
+        pane.repeat = title.is_some_and(|title| normalize(title) == normalize(&pane.title));
+    }
 }
 
 /// One row per plugin action the bar can run.
