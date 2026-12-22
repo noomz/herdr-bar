@@ -1627,9 +1627,14 @@ fn jump_on_machine(
         pane.map(ShowTarget::Pane).or(tab.map(ShowTarget::Tab))
     };
     if let Some(target) = target {
-        if (!unvalidated || item.machine_boot_id.is_some())
-            && client.show_machine(machine, item.machine_boot_id.as_deref(), target).is_ok()
-        {
+        // A row from the cache (`unvalidated`) carries the boot_id of whatever server
+        // answered when the snapshot was saved. Once that server restarts, the client
+        // resolves the show by that id, refuses it with an "endpoint unavailable"
+        // notice while the API still answers ok, and the jump looks successful. Name
+        // the machine by label only for such a row; a live snapshot's boot_id still
+        // pins the machine.
+        let boot_id = if unvalidated { None } else { item.machine_boot_id.as_deref() };
+        if client.show_machine(machine, boot_id, target).is_ok() {
             return Ok(());
         }
     }
@@ -3176,7 +3181,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unvalidated_cached_remote_uses_boot_id_show_machine_without_cli_validation() {
+    fn unvalidated_cached_remote_shows_machine_by_label_without_the_cached_boot_id() {
         let fake = Fake::new(testutil::snapshot());
         fake.set(|s| s.machine_show = true);
         let config = Config::default();
@@ -3195,7 +3200,7 @@ mod tests {
         let agent = b.pool.iter().find(|item| item.machine.as_deref() == Some("drm") && item.kind == KIND_AGENT).unwrap().clone();
         fake.clear_calls();
         b.jump(&agent).unwrap();
-        assert_eq!(fake.all_calls(), vec![vec!["show", "drm", "boot-remote", agent.pane_id.as_deref().unwrap()]]);
+        assert_eq!(fake.all_calls(), vec![vec!["show", "drm", "", agent.pane_id.as_deref().unwrap()]]);
         assert!(!log.exists());
     }
 
