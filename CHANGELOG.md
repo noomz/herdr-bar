@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Everything no longer lists a named pane twice when its agent row, or the row
+  of a tab with no other pane, has the same name. `%` still lists every named
+  pane.
 - Add a `machines` setting that lists rows from the other machines saved in
   Herdr. Off by default. With `"machines": {"enabled": true}`, each machine's
   snapshot is read over `herdr --machine <label>` on its own background

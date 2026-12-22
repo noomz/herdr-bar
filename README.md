@@ -322,8 +322,9 @@ session has more than one — every workspace. Selecting an agent focuses its ta
 and its pane; selecting a workspace focuses the workspace.
 
 `% panes` switches to one row per named pane. Unnamed panes stay out of the
-list. Named panes also appear in Everything and participate in its searches;
-the pane filter narrows the list to just those direct pane targets. Selecting a
+list. Named panes also appear in Everything and participate in its searches,
+except a pane named like the agent or single-pane tab row that already leads to
+it; the pane filter narrows the list to just those direct pane targets. Selecting a
 pane focuses its tab and that exact pane.
 
 **Plugin actions.** With `"actions": true`, every plugin action you could bind
