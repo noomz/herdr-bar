@@ -432,29 +432,29 @@ mod tests {
     #[test]
     fn only_enabled_included_machines_are_asked() {
         let machines = pyjson::loads(
-            r#"[{"label": "drm", "enabled": true}, {"label": "omarchy", "enabled": true},
+            r#"[{"label": "gpubox", "enabled": true}, {"label": "omarchy", "enabled": true},
                 {"label": "spare", "enabled": false}, {"label": "", "enabled": true}, {"enabled": true}]"#,
         )
         .unwrap();
-        assert_eq!(enabled_labels(&machines, &sources(&["*"])), vec!["drm", "omarchy"]);
+        assert_eq!(enabled_labels(&machines, &sources(&["*"])), vec!["gpubox", "omarchy"]);
         assert_eq!(enabled_labels(&machines, &sources(&["omarchy", "spare"])), vec!["omarchy"]);
         assert!(enabled_labels(&Value::Null, &sources(&["*"])).is_empty());
     }
 
     #[test]
     fn commands_run_on_the_machine() {
-        assert_eq!(on_machine("drm", &["tab", "focus", "w1:t4"]), vec!["--machine", "drm", "tab", "focus", "w1:t4"]);
+        assert_eq!(on_machine("gpubox", &["tab", "focus", "w1:t4"]), vec!["--machine", "gpubox", "tab", "focus", "w1:t4"]);
     }
 
     #[test]
     fn a_snapshot_answer_becomes_that_machines_rows() {
         let snapshot = pyjson::dumps(&crate::testutil::snapshot(), false);
         let answer = format!(r#"{{"id": "cli:api:snapshot", "result": {{"snapshot": {}}}}}"#, snapshot);
-        let pool = pool_of("drm", &answer, &Config::default()).unwrap();
+        let pool = pool_of("gpubox", &answer, &Config::default()).unwrap();
         assert!(!pool.items.is_empty());
-        assert!(pool.items.iter().all(|item| item.machine.as_deref() == Some("drm") && item.key.ends_with("@drm")));
-        assert!(pool_of("drm", "garbage", &Config::default()).is_err());
-        assert!(pool_of("drm", r#"{"result": {}}"#, &Config::default()).is_err());
+        assert!(pool.items.iter().all(|item| item.machine.as_deref() == Some("gpubox") && item.key.ends_with("@gpubox")));
+        assert!(pool_of("gpubox", "garbage", &Config::default()).is_err());
+        assert!(pool_of("gpubox", r#"{"result": {}}"#, &Config::default()).is_err());
     }
 
     fn snapshot_answer(boot_id: &str) -> String {
@@ -484,10 +484,10 @@ mod tests {
     fn cache_round_trips_atomically_and_filters_invalid_entries() {
         let dir = crate::testutil::TempDir::new();
         let cache_dir = dir.path().join("machines");
-        let answer_drm = snapshot_answer("boot-drm");
+        let answer_gpubox = snapshot_answer("boot-gpubox");
         let answer_omarchy = snapshot_answer("boot-omarchy");
 
-        save_cached(&cache_dir, "drm", &answer_drm);
+        save_cached(&cache_dir, "gpubox", &answer_gpubox);
         save_cached(&cache_dir, "omarchy", &answer_omarchy);
 
         let names: Vec<String> = std::fs::read_dir(&cache_dir)
@@ -498,19 +498,19 @@ mod tests {
         assert!(names.iter().all(|name| !name.starts_with('.') && name.ends_with(".json")));
 
         std::fs::write(cache_dir.join("corrupt.json"), "{not json").unwrap();
-        std::fs::write(cache_dir.join(".hidden.json"), &answer_drm).unwrap();
+        std::fs::write(cache_dir.join(".hidden.json"), &answer_gpubox).unwrap();
         let now = unix_now();
-        write_cache_entry(&cache_dir, "badver.json", Value::Int(2), "badver", now, &answer_drm);
-        write_cache_entry(&cache_dir, "boolver.json", Value::Bool(true), "boolver", now, &answer_drm);
-        write_cache_entry(&cache_dir, "expired.json", Value::Int(1), "expired", now - CACHE_TTL_SECS - 10, &answer_drm);
-        write_cache_entry(&cache_dir, "future.json", Value::Int(1), "future", now + 600, &answer_drm);
-        write_cache_entry(&cache_dir, "empty.json", Value::Int(1), "", now, &answer_drm);
+        write_cache_entry(&cache_dir, "badver.json", Value::Int(2), "badver", now, &answer_gpubox);
+        write_cache_entry(&cache_dir, "boolver.json", Value::Bool(true), "boolver", now, &answer_gpubox);
+        write_cache_entry(&cache_dir, "expired.json", Value::Int(1), "expired", now - CACHE_TTL_SECS - 10, &answer_gpubox);
+        write_cache_entry(&cache_dir, "future.json", Value::Int(1), "future", now + 600, &answer_gpubox);
+        write_cache_entry(&cache_dir, "empty.json", Value::Int(1), "", now, &answer_gpubox);
 
-        let (pools, answers) = load_cached(&cache_dir, &sources(&["drm", "badver", "expired", "future"]), &Config::default());
-        assert_eq!(pools.keys().cloned().collect::<Vec<_>>(), vec!["drm"]);
-        assert_eq!(answers.get("drm").map(|e| e.answer.as_str()), Some(answer_drm.as_str()));
-        assert!(!pools["drm"].items.is_empty());
-        assert!(pools["drm"].items.iter().all(|item| item.machine.as_deref() == Some("drm")));
+        let (pools, answers) = load_cached(&cache_dir, &sources(&["gpubox", "badver", "expired", "future"]), &Config::default());
+        assert_eq!(pools.keys().cloned().collect::<Vec<_>>(), vec!["gpubox"]);
+        assert_eq!(answers.get("gpubox").map(|e| e.answer.as_str()), Some(answer_gpubox.as_str()));
+        assert!(!pools["gpubox"].items.is_empty());
+        assert!(pools["gpubox"].items.iter().all(|item| item.machine.as_deref() == Some("gpubox")));
     }
 
     #[cfg(unix)]
@@ -543,12 +543,12 @@ mod tests {
         let dir = crate::testutil::TempDir::new();
         let marker = dir.path().join("fetched");
         let answer_file = dir.path().join("answer.json");
-        std::fs::write(&answer_file, snapshot_answer("boot-drm")).unwrap();
+        std::fs::write(&answer_file, snapshot_answer("boot-gpubox")).unwrap();
         let script = write_script(
             dir.path(),
             "herdr",
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"drm\",\"enabled\":true}}]\\n'\nelse\n  touch '{}'\n  cat '{}'\nfi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"gpubox\",\"enabled\":true}}]\\n'\nelse\n  touch '{}'\n  cat '{}'\nfi\n",
                 marker.display(),
                 answer_file.display()
             ),
@@ -566,8 +566,8 @@ mod tests {
         }
         assert!(marker.exists(), "startup thread must eagerly fetch before pump()");
 
-        let arrivals = wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Rows(l, Ok(_)) if l == "drm")));
-        assert!(arrivals.iter().any(|x| matches!(x, Arrival::Labels(ls) if ls == &["drm"])));
+        let arrivals = wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Rows(l, Ok(_)) if l == "gpubox")));
+        assert!(arrivals.iter().any(|x| matches!(x, Arrival::Labels(ls) if ls == &["gpubox"])));
     }
 
     #[cfg(unix)]
@@ -578,7 +578,7 @@ mod tests {
         let cache_dir = dir.path().join("cache");
         let answer_a = snapshot_answer("boot-a");
         let answer_b = snapshot_answer("boot-b");
-        save_cached(&cache_dir, "drm", &answer_a);
+        save_cached(&cache_dir, "gpubox", &answer_a);
 
         let current_answer = dir.path().join("current.json");
         std::fs::write(&current_answer, &answer_a).unwrap();
@@ -586,7 +586,7 @@ mod tests {
             dir.path(),
             "herdr",
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"drm\",\"enabled\":true}}]\\n'\nelse\n  cat '{}'\nfi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"gpubox\",\"enabled\":true}}]\\n'\nelse\n  cat '{}'\nfi\n",
                 current_answer.display()
             ),
         );
@@ -594,18 +594,18 @@ mod tests {
         vars.set("HERDR_BIN_PATH", &script);
 
         let (mut machines, cached) = Machines::start(&config_with(&["*"]), Some(cache_dir.clone())).unwrap();
-        assert!(cached.contains_key("drm"));
+        assert!(cached.contains_key("gpubox"));
 
-        let first = wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Unchanged(l) if l == "drm")));
+        let first = wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Unchanged(l) if l == "gpubox")));
         assert!(!first.iter().any(|x| matches!(x, Arrival::Rows(..))));
 
         std::fs::write(&current_answer, &answer_b).unwrap();
-        machines.states.insert("drm".into(), FetchState::Idle(0.0));
-        let second = wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Rows(l, Ok(_)) if l == "drm")));
-        assert!(second.iter().any(|x| matches!(x, Arrival::Rows(l, Ok(_)) if l == "drm")));
+        machines.states.insert("gpubox".into(), FetchState::Idle(0.0));
+        let second = wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Rows(l, Ok(_)) if l == "gpubox")));
+        assert!(second.iter().any(|x| matches!(x, Arrival::Rows(l, Ok(_)) if l == "gpubox")));
 
         let (_, reloaded_answers) = load_cached(&cache_dir, &sources(&["*"]), &Config::default());
-        assert_eq!(reloaded_answers.get("drm").map(|e| e.answer.as_str()), Some(answer_b.as_str()));
+        assert_eq!(reloaded_answers.get("gpubox").map(|e| e.answer.as_str()), Some(answer_b.as_str()));
     }
 
     #[cfg(unix)]
@@ -616,12 +616,12 @@ mod tests {
         let cache_dir = dir.path().join("cache");
         let answer = snapshot_answer("boot-idle");
         let old_saved_at = unix_now() - CACHE_TOUCH_SECS - 120;
-        let file = cache_path(&cache_dir, "drm");
+        let file = cache_path(&cache_dir, "gpubox");
         write_cache_entry(
             &cache_dir,
             file.file_name().unwrap().to_str().unwrap(),
             Value::Int(1),
-            "drm",
+            "gpubox",
             old_saved_at,
             &answer,
         );
@@ -631,7 +631,7 @@ mod tests {
             dir.path(),
             "herdr",
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"drm\",\"enabled\":true}}]\\n'\nelse\n  cat '{}'\nfi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"gpubox\",\"enabled\":true}}]\\n'\nelse\n  cat '{}'\nfi\n",
                 answer_file.display()
             ),
         );
@@ -639,14 +639,14 @@ mod tests {
         vars.set("HERDR_BIN_PATH", &script);
 
         let (mut machines, _) = Machines::start(&config_with(&["*"]), Some(cache_dir.clone())).unwrap();
-        wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Unchanged(l) if l == "drm")));
+        wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Unchanged(l) if l == "gpubox")));
 
         let (_, reloaded) = load_cached(&cache_dir, &sources(&["*"]), &Config::default());
-        assert!(reloaded["drm"].saved_at > old_saved_at);
+        assert!(reloaded["gpubox"].saved_at > old_saved_at);
 
         let blocker = dir.path().join("not-a-dir");
         std::fs::write(&blocker, "").unwrap();
-        assert_eq!(save_cached(&blocker.join("cache"), "drm", &answer), None);
+        assert_eq!(save_cached(&blocker.join("cache"), "gpubox", &answer), None);
     }
 
     #[cfg(unix)]
@@ -656,7 +656,7 @@ mod tests {
         let dir = crate::testutil::TempDir::new();
         let cache_dir = dir.path().join("cache");
         let answer = snapshot_answer("boot-ok");
-        save_cached(&cache_dir, "drm", &answer);
+        save_cached(&cache_dir, "gpubox", &answer);
         save_cached(&cache_dir, "other", &answer);
         save_cached(&cache_dir, "disabled", &answer);
         save_cached(&cache_dir, "removed", &answer);
@@ -667,17 +667,17 @@ mod tests {
             dir.path(),
             "herdr",
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"drm\",\"enabled\":true}},{{\"label\":\"other\",\"enabled\":true}},{{\"label\":\"disabled\",\"enabled\":false}}]\\n'\nelse\n  cat '{}'\nfi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"machine\" ]; then\n  printf '[{{\"label\":\"gpubox\",\"enabled\":true}},{{\"label\":\"other\",\"enabled\":true}},{{\"label\":\"disabled\",\"enabled\":false}}]\\n'\nelse\n  cat '{}'\nfi\n",
                 answer_file.display()
             ),
         );
         let mut vars = crate::testutil::EnvVars::new();
         vars.set("HERDR_BIN_PATH", &script);
 
-        let (mut machines, _) = Machines::start(&config_with(&["drm"]), Some(cache_dir.clone())).unwrap();
+        let (mut machines, _) = Machines::start(&config_with(&["gpubox"]), Some(cache_dir.clone())).unwrap();
         wait_arrivals(&mut machines, |a| a.iter().any(|x| matches!(x, Arrival::Labels(_))));
 
-        assert!(cache_path(&cache_dir, "drm").exists());
+        assert!(cache_path(&cache_dir, "gpubox").exists());
         assert!(cache_path(&cache_dir, "other").exists());
         assert!(!cache_path(&cache_dir, "disabled").exists());
         assert!(!cache_path(&cache_dir, "removed").exists());

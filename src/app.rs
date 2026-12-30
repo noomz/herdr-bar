@@ -2881,24 +2881,24 @@ mod tests {
     fn remote_rows_join_their_sections_and_survive_a_failure() {
         let mut t = bar();
         let (items, panes) = (t.bar.items().len(), t.bar.pane_items().len());
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         assert_eq!(t.bar.items().len(), 2 * items);
         assert_eq!(t.bar.pane_items().len(), 2 * panes);
-        assert!(t.bar.items()[items..].iter().all(|item| item.machine.as_deref() == Some("drm")));
-        assert!(t.bar.pane_items()[panes..].iter().all(|item| item.machine.as_deref() == Some("drm")));
-        let rows = on(&t.bar, "drm");
+        assert!(t.bar.items()[items..].iter().all(|item| item.machine.as_deref() == Some("gpubox")));
+        assert!(t.bar.pane_items()[panes..].iter().all(|item| item.machine.as_deref() == Some("gpubox")));
+        let rows = on(&t.bar, "gpubox");
         assert_eq!(rows, items + panes);
 
-        t.bar.receive(Arrival::Rows("drm".into(), Err("timed out".into())));
-        assert_eq!(on(&t.bar, "drm"), rows, "the last good rows stay");
-        assert_eq!(t.bar.status.as_deref(), Some("drm unavailable"));
+        t.bar.receive(Arrival::Rows("gpubox".into(), Err("timed out".into())));
+        assert_eq!(on(&t.bar, "gpubox"), rows, "the last good rows stay");
+        assert_eq!(t.bar.status.as_deref(), Some("gpubox unavailable"));
         t.bar.status = None;
-        t.bar.receive(Arrival::Rows("drm".into(), Err("timed out".into())));
+        t.bar.receive(Arrival::Rows("gpubox".into(), Err("timed out".into())));
         assert_eq!(t.bar.status, None, "told once until it answers again");
 
         // A local refresh keeps them, and the local rows stay local.
         t.bar.refresh(true);
-        assert_eq!(on(&t.bar, "drm"), rows);
+        assert_eq!(on(&t.bar, "gpubox"), rows);
         assert_eq!(t.bar.items().iter().filter(|item| item.machine.is_none()).count(), items);
         assert!(t.bar.current_key.as_deref().is_some_and(|key| !key.contains('@')));
     }
@@ -2907,7 +2907,7 @@ mod tests {
     #[test]
     fn typing_a_machine_label_finds_its_rows() {
         let mut t = bar();
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         t.bar.receive(remote("omarchy"));
         t.bar.set_query("omarchy".into(), None);
         assert!(!t.bar.rows.is_empty());
@@ -2918,7 +2918,7 @@ mod tests {
     #[test]
     fn remote_rows_rest_after_this_machines() {
         let mut t = bar();
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         let machines: Vec<bool> = t.bar.rows.iter().map(|row| t.bar.pool[row.item].machine.is_some()).collect();
         let first_remote = machines.iter().position(|remote| *remote).unwrap();
         assert!(machines[first_remote..].iter().all(|remote| *remote));
@@ -2928,14 +2928,14 @@ mod tests {
     #[test]
     fn remote_rows_refuse_close_and_rename() {
         let mut t = bar();
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         t.bar.selected = index_of(&t.bar, |item| item.machine.is_some() && item.kind == KIND_AGENT);
         press(&mut t.bar, &[DELETE]);
         assert!(t.bar.pending_close.is_none());
-        assert_eq!(t.bar.status.as_deref(), Some("rows on drm cannot be closed here"));
+        assert_eq!(t.bar.status.as_deref(), Some("rows on gpubox cannot be closed here"));
         press(&mut t.bar, &[b"\x12"]);
         assert!(t.bar.pending_rename.is_none());
-        assert_eq!(t.bar.status.as_deref(), Some("rows on drm cannot be renamed here"));
+        assert_eq!(t.bar.status.as_deref(), Some("rows on gpubox cannot be renamed here"));
         assert!(t.fake.calls("close").is_empty());
         assert!(t.fake.calls("rename").is_empty());
     }
@@ -2948,7 +2948,7 @@ mod tests {
             press(&mut t.bar, &[DELETE]);
             t.bar.pending_close.take().unwrap().2
         };
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         t.bar.selected = 0;
         press(&mut t.bar, &[DELETE]);
         assert_eq!(t.bar.pending_close.take().unwrap().2, before);
@@ -2958,14 +2958,14 @@ mod tests {
     #[test]
     fn remote_panes_never_read_or_date_locally() {
         let mut t = bar();
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         let index = t.bar.pool.iter().position(|item| item.machine.is_some() && item.pane_id.is_some()).unwrap();
         t.fake.clear_calls();
         assert_eq!(t.bar.age_of(index), None);
         let (_, loading) = t.bar.preview_lines(Some(index));
         assert!(loading);
         let pending = t.bar.preview_pending.clone().unwrap().0;
-        assert!(pending.ends_with("@drm"));
+        assert!(pending.ends_with("@gpubox"));
         t.bar.preview_pending = Some((pending.clone(), 0.0));
         t.bar.pump_preview(10);
         t.bar.pump_ages();
@@ -2979,7 +2979,7 @@ mod tests {
     #[test]
     fn a_remote_jump_runs_on_that_machine_and_says_where_to_look() {
         let mut t = bar();
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         let dir = testutil::TempDir::new();
         let log = dir.path().join("calls");
         let script = dir.path().join("herdr");
@@ -2997,12 +2997,12 @@ mod tests {
         t.bar.jump(&space).unwrap();
         assert!(t.fake.all_calls().is_empty(), "nothing goes to this machine's server");
         let calls = std::fs::read_to_string(&log).unwrap();
-        let notify = "notification show Focused on drm --body Switch to drm in the Herdr sidebar to see it.";
+        let notify = "notification show Focused on gpubox --body Switch to gpubox in the Herdr sidebar to see it.";
         let expected = vec![
-            format!("--machine drm tab focus {}", agent.tab_id.as_deref().unwrap()),
-            format!("--machine drm agent focus {}", agent.pane_id.as_deref().unwrap()),
+            format!("--machine gpubox tab focus {}", agent.tab_id.as_deref().unwrap()),
+            format!("--machine gpubox agent focus {}", agent.pane_id.as_deref().unwrap()),
             notify.to_string(),
-            format!("--machine drm workspace focus {}", space.workspace_id),
+            format!("--machine gpubox workspace focus {}", space.workspace_id),
             notify.to_string(),
         ];
         assert_eq!(calls.lines().collect::<Vec<_>>(), expected);
@@ -3012,7 +3012,7 @@ mod tests {
     #[test]
     fn a_remote_jump_asks_the_client_to_show_that_machine_by_boot_id() {
         let mut t = bar();
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         t.fake.set(|s| s.machine_show = true);
         let dir = testutil::TempDir::new();
         let log = dir.path().join("calls");
@@ -3025,7 +3025,7 @@ mod tests {
         t.fake.clear_calls();
         t.bar.jump(&agent).unwrap();
         t.bar.jump(&space).unwrap();
-        let show = |id: &str| vec!["show".to_string(), "drm".into(), "boot-remote".into(), id.to_string()];
+        let show = |id: &str| vec!["show".to_string(), "gpubox".into(), "boot-remote".into(), id.to_string()];
         assert_eq!(
             t.fake.all_calls(),
             vec![show(agent.pane_id.as_deref().unwrap()), show(&space.workspace_id)]
@@ -3062,13 +3062,13 @@ mod tests {
     #[test]
     fn labels_arrival_prunes_removed_machines_from_remote_and_pool() {
         let mut t = bar();
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         t.bar.receive(remote("omarchy"));
-        let drm_rows = on(&t.bar, "drm");
-        assert!(drm_rows > 0 && on(&t.bar, "omarchy") > 0);
+        let gpubox_rows = on(&t.bar, "gpubox");
+        assert!(gpubox_rows > 0 && on(&t.bar, "omarchy") > 0);
 
-        t.bar.receive(Arrival::Labels(vec!["drm".into()]));
-        assert_eq!(on(&t.bar, "drm"), drm_rows);
+        t.bar.receive(Arrival::Labels(vec!["gpubox".into()]));
+        assert_eq!(on(&t.bar, "gpubox"), gpubox_rows);
         assert_eq!(on(&t.bar, "omarchy"), 0);
         assert!(!t.bar.remote.contains_key("omarchy"));
     }
@@ -3077,18 +3077,18 @@ mod tests {
     #[test]
     fn unchanged_arrival_clears_unavailable_without_disturbing_rows() {
         let mut t = bar();
-        t.bar.receive(remote("drm"));
+        t.bar.receive(remote("gpubox"));
         let rows_before: Vec<String> = t.bar.rows.iter().map(|row| t.bar.pool[row.item].key.clone()).collect();
-        t.bar.receive(Arrival::Rows("drm".into(), Err("timed out".into())));
-        assert_eq!(t.bar.status.as_deref(), Some("drm unavailable"));
+        t.bar.receive(Arrival::Rows("gpubox".into(), Err("timed out".into())));
+        assert_eq!(t.bar.status.as_deref(), Some("gpubox unavailable"));
         t.bar.status = None;
 
-        t.bar.receive(Arrival::Unchanged("drm".into()));
+        t.bar.receive(Arrival::Unchanged("gpubox".into()));
         let rows_after: Vec<String> = t.bar.rows.iter().map(|row| t.bar.pool[row.item].key.clone()).collect();
         assert_eq!(rows_after, rows_before);
 
-        t.bar.receive(Arrival::Rows("drm".into(), Err("timed out".into())));
-        assert_eq!(t.bar.status.as_deref(), Some("drm unavailable"));
+        t.bar.receive(Arrival::Rows("gpubox".into(), Err("timed out".into())));
+        assert_eq!(t.bar.status.as_deref(), Some("gpubox unavailable"));
     }
 
     #[cfg(unix)]
@@ -3098,7 +3098,7 @@ mod tests {
         let config = Config::default();
         let mut b = Bar::new(fake.client(), config.clone(), Recents::new(None), Theme::new(None, None, None));
         let mut cached = BTreeMap::new();
-        cached.insert("drm".into(), Pool::build(&testutil::snapshot(), &config).on_machine("drm", Some("boot-old")));
+        cached.insert("gpubox".into(), Pool::build(&testutil::snapshot(), &config).on_machine("gpubox", Some("boot-old")));
         b.bootstrap(Ok(Pool::build(&testutil::snapshot(), &config)), Vec::new(), cached).unwrap();
 
         let dir = testutil::TempDir::new();
@@ -3123,7 +3123,7 @@ mod tests {
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         b.client.bin_path = script.to_string_lossy().into_owned();
 
-        let agent = b.pool.iter().find(|item| item.machine.as_deref() == Some("drm") && item.kind == KIND_AGENT).unwrap().clone();
+        let agent = b.pool.iter().find(|item| item.machine.as_deref() == Some("gpubox") && item.kind == KIND_AGENT).unwrap().clone();
 
         write_snap("boot-new");
         let err = b.jump(&agent).unwrap_err();
@@ -3135,8 +3135,8 @@ mod tests {
         write_snap("boot-old");
         b.jump(&agent).unwrap();
         let calls = std::fs::read_to_string(&log).unwrap();
-        assert!(calls.contains("--machine drm api snapshot"));
-        assert!(calls.contains("--machine drm tab focus"));
+        assert!(calls.contains("--machine gpubox api snapshot"));
+        assert!(calls.contains("--machine gpubox tab focus"));
 
         let _ = std::fs::remove_file(&log);
         let mut moved = testutil::snapshot();
@@ -3167,7 +3167,7 @@ mod tests {
         };
         let mut timed_bar = Bar::new(fake.client(), timed_cfg.clone(), Recents::new(None), Theme::new(None, None, None));
         let mut cached_timed = BTreeMap::new();
-        cached_timed.insert("drm".into(), Pool::build(&testutil::snapshot(), &timed_cfg).on_machine("drm", Some("boot-old")));
+        cached_timed.insert("gpubox".into(), Pool::build(&testutil::snapshot(), &timed_cfg).on_machine("gpubox", Some("boot-old")));
         timed_bar.bootstrap(Ok(Pool::build(&testutil::snapshot(), &timed_cfg)), Vec::new(), cached_timed).unwrap();
         let slow_script = dir.path().join("herdr-slow");
         std::fs::write(&slow_script, "#!/bin/sh\nsleep 2\n").unwrap();
@@ -3187,7 +3187,7 @@ mod tests {
         let config = Config::default();
         let mut b = Bar::new(fake.client(), config.clone(), Recents::new(None), Theme::new(None, None, None));
         let mut cached = BTreeMap::new();
-        cached.insert("drm".into(), Pool::build(&testutil::snapshot(), &config).on_machine("drm", Some("boot-remote")));
+        cached.insert("gpubox".into(), Pool::build(&testutil::snapshot(), &config).on_machine("gpubox", Some("boot-remote")));
         b.bootstrap(Ok(Pool::build(&testutil::snapshot(), &config)), Vec::new(), cached).unwrap();
 
         let dir = testutil::TempDir::new();
@@ -3197,10 +3197,10 @@ mod tests {
         std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         b.client.bin_path = script.to_string_lossy().into_owned();
 
-        let agent = b.pool.iter().find(|item| item.machine.as_deref() == Some("drm") && item.kind == KIND_AGENT).unwrap().clone();
+        let agent = b.pool.iter().find(|item| item.machine.as_deref() == Some("gpubox") && item.kind == KIND_AGENT).unwrap().clone();
         fake.clear_calls();
         b.jump(&agent).unwrap();
-        assert_eq!(fake.all_calls(), vec![vec!["show", "drm", "", agent.pane_id.as_deref().unwrap()]]);
+        assert_eq!(fake.all_calls(), vec![vec!["show", "gpubox", "", agent.pane_id.as_deref().unwrap()]]);
         assert!(!log.exists());
     }
 
