@@ -290,17 +290,17 @@ mod tests {
     fn machines_default_to_every_machine_within_budget() {
         let sources = with("machines", r#"{"enabled": true}"#).machines.unwrap();
         assert_eq!(sources.timeout_ms, 1500);
-        assert!(sources.includes("drm"));
+        assert!(sources.includes("gpubox"));
         assert!(sources.includes("omarchy"));
     }
 
     #[test]
     fn machines_honor_include_and_timeout() {
-        let sources = with("machines", r#"{"enabled": true, "include": ["drm"], "timeout_ms": 250}"#).machines.unwrap();
+        let sources = with("machines", r#"{"enabled": true, "include": ["gpubox"], "timeout_ms": 250}"#).machines.unwrap();
         assert_eq!(sources.timeout_ms, 250);
-        assert!(sources.includes("drm"));
+        assert!(sources.includes("gpubox"));
         assert!(!sources.includes("omarchy"));
-        assert!(!with("machines", r#"{"enabled": true, "include": []}"#).machines.unwrap().includes("drm"));
+        assert!(!with("machines", r#"{"enabled": true, "include": []}"#).machines.unwrap().includes("gpubox"));
         for value in ["-5", "0", "\"fast\"", "1.5"] {
             let text = format!(r#"{{"enabled": true, "timeout_ms": {}}}"#, value);
             assert_eq!(with("machines", &text).machines.unwrap().timeout_ms, 1500, "timeout_ms = {}", value);
