@@ -1043,13 +1043,13 @@ mod tests {
     #[test]
     fn remote_rows_qualify_their_key_and_search_on_the_label() {
         let local = items();
-        let remote: Vec<Item> = items().into_iter().map(|item| item.on_machine("drm")).collect();
+        let remote: Vec<Item> = items().into_iter().map(|item| item.on_machine("gpubox")).collect();
         for (local, remote) in local.iter().zip(&remote) {
-            assert_eq!(remote.key, format!("{}@drm", local.key));
-            assert_eq!(remote.machine.as_deref(), Some("drm"));
+            assert_eq!(remote.key, format!("{}@gpubox", local.key));
+            assert_eq!(remote.machine.as_deref(), Some("gpubox"));
             assert_eq!(remote.pane_id, local.pane_id, "ids stay as the machine knows them");
             assert!(!remote.focused);
-            assert_eq!(remote.fields.last().map(String::as_str), Some("drm"));
+            assert_eq!(remote.fields.last().map(String::as_str), Some("gpubox"));
             assert_eq!(remote.fields.len(), remote.prepared.len());
             assert_eq!(remote.detail_field, local.detail_field);
         }
